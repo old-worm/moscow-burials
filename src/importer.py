@@ -41,6 +41,8 @@ from src.parser import (
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 2000
+JSON_READ_CHUNK_SIZE = 256 * 1024
+JSON_MAX_BUFFER_SIZE = 16 * 1024 * 1024
 SUPPORTED_SOURCE_EXTS = frozenset({".xlsx", ".json", ".csv", ".xml"})
 FILENAME_DMY_RE = re.compile(r"(?<!\d)(\d{2})\.(\d{2})\.(20\d{2})(?!\d)")
 FILENAME_YMD_RE = re.compile(r"(?<!\d)(20\d{2})-(\d{2})-(\d{2})(?!\d)")
@@ -708,9 +710,11 @@ def _iter_json_objects_from_file(
 ) -> Iterator[dict[str, Any]]:
     """Потоково извлекает JSON-объекты верхнего уровня из массива JSON или JSONL.
 
-    Использует быстрый построчный разбор однострочных объектов через json.loads
-    с автоматическим откатом на потоковый JSONDecoder.raw_decode для многострочного JSON.
-    Проверяет целостность JSON-документа и выбрасывает DataValidationError при обрыве файла.
+    Читает файл фиксированными текстовыми чанками и разбирает объекты через
+    JSONDecoder.raw_decode, поэтому одинаково корректно и с ограниченным
+    потреблением памяти обрабатывает многострочный JSON, минифицированный
+    однострочный JSON любого размера и JSONL. Проверяет целостность
+    JSON-документа и выбрасывает DataValidationError при обрыве файла.
 
     Args:
         file_path: Путь к JSON-файлу.
@@ -738,18 +742,25 @@ def _iter_json_objects_from_file(
     decoder = json.JSONDecoder()
     buffer = ""
     first_char: str | None = None
-    last_non_ws_char: str = ""
+    last_non_ws_char = ""
+    is_array = False
+    array_opened = False
     objs_yielded = 0
 
     try:
         with path.open("r", encoding=chosen_enc) as f:
-            for raw_line in f:
-                if "\x00" in raw_line:
+            while True:
+                chunk = f.read(JSON_READ_CHUNK_SIZE)
+                if not chunk:
+                    break
+                if "\x00" in chunk:
                     raise DataValidationError(
                         f"Файл «{name}» содержит бинарные данные (нулевые байты) "
                         f"и не является корректным JSON-документом."
                     )
-                stripped = raw_line.strip().lstrip("\ufeff").strip()
+                if first_char is None:
+                    chunk = chunk.lstrip("\ufeff")
+                stripped = chunk.strip()
                 if stripped:
                     if first_char is None:
                         first_char = stripped[0]
@@ -757,33 +768,21 @@ def _iter_json_objects_from_file(
                             raise DataValidationError(
                                 f"Файл «{name}» не является корректным JSON-документом."
                             )
+                        is_array = first_char == "["
                     last_non_ws_char = stripped[-1]
 
-                if not buffer:
-                    if not stripped or stripped in ("[", "]", ","):
-                        continue
-                    candidate = (
-                        stripped[:-1].rstrip() if stripped.endswith(",") else stripped
-                    )
-                    if candidate.startswith("{") and candidate.endswith("}"):
-                        try:
-                            obj = json.loads(candidate)
-                            if isinstance(obj, dict):
-                                objs_yielded += 1
-                                yield obj
-                                continue
-                        except json.JSONDecodeError:
-                            pass
-
-                buffer += raw_line
-                if len(buffer) > 16 * 1024 * 1024:
-                    raise DataValidationError(
-                        f"Файл JSON «{name}» содержит синтаксическую ошибку или повреждён."
-                    )
+                buffer += chunk
                 idx = 0
                 buf_len = len(buffer)
+                if is_array and not array_opened:
+                    while idx < buf_len and buffer[idx] in " \t\r\n":
+                        idx += 1
+                    if idx < buf_len and buffer[idx] == "[":
+                        array_opened = True
+                        idx += 1
+
                 while idx < buf_len:
-                    while idx < buf_len and buffer[idx] in " \t\r\n[,":
+                    while idx < buf_len and buffer[idx] in " \t\r\n,":
                         idx += 1
                     if idx >= buf_len or buffer[idx] == "]":
                         break
@@ -800,6 +799,10 @@ def _iter_json_objects_from_file(
                     except json.JSONDecodeError:
                         break
                 buffer = buffer[idx:]
+                if len(buffer) > JSON_MAX_BUFFER_SIZE:
+                    raise DataValidationError(
+                        f"Файл JSON «{name}» содержит синтаксическую ошибку или повреждён."
+                    )
     except UnicodeDecodeError as exc:
         raise DataValidationError(
             f"Файл «{name}» имеет неподдерживаемую кодировку или содержит бинарные данные "

@@ -1474,6 +1474,79 @@ class InputValidationTest(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_8_minified_single_line_json_across_chunks_and_truncated(self) -> None:
+        """П.8: Минифицированный однострочный JSON крупнее буфера/чанка и оборванный однострочный JSON."""
+        records = []
+        for idx in range(120):
+            records.append(
+                {
+                    "PlaceNumber": f"ЗИ/002/3.3/{1667 + idx}",
+                    "GraveType": "урной в землю",
+                    "HasTombstone": "да",
+                    "Inscription": [
+                        {
+                            "Inscription": f"Щукина Людмила Александровна {idx},16.03.1954,18.12.2015"
+                        },
+                        {
+                            "Inscription": f"Щукина Людмила Александровна {idx},16.03.1954"
+                        },
+                    ],
+                    "Cemetery": "Алексеевское",
+                    "global_id": 2606331479 + idx,
+                    "geoData": {
+                        "coordinates": [
+                            [
+                                [37.646275566, 55.817814509],
+                                [37.646255936, 55.817816769],
+                                [37.646258643, 55.817824005],
+                                [37.64627797, 55.817821853],
+                                [37.646275566, 55.817814509],
+                            ]
+                        ],
+                        "type": "Polygon",
+                    },
+                    "geodata_center": "",
+                }
+            )
+        minified_text = json.dumps(records, ensure_ascii=False, separators=(",", ":"))
+        self.assertNotIn("\n", minified_text)
+
+        minified_path = self.root / "minified_single_line.json"
+        minified_path.write_text(minified_text, encoding="utf-8")
+
+        # Размер файла (~45 КБ) превышает и чанк (4 КБ), и лимит буфера (16 КБ):
+        # раньше однострочный файл крупнее JSON_MAX_BUFFER_SIZE падал с синтаксической ошибкой.
+        with (
+            patch("src.importer.JSON_READ_CHUNK_SIZE", 4096),
+            patch("src.importer.JSON_MAX_BUFFER_SIZE", 16384),
+        ):
+            stats = import_file(minified_path, self.db_path)
+
+        self.assertEqual(stats.plots_seen, 120)
+        self.assertEqual(stats.plots_inserted, 120)
+        meta = get_db_meta(self.db_path)
+        self.assertEqual(meta["total_plots"], 120)
+
+        # Проверяем, что координаты и площадь извлеклись из geoData при пустом geodata_center
+        res = search_plots(self.db_path, SearchQuery(global_id=2606331479))
+        self.assertEqual(len(res.results), 1)
+        plot = res.results[0]
+        self.assertEqual(plot.cemetery_name, "Алексеевское")
+        self.assertEqual(plot.place_number, "ЗИ/002/3.3/1667")
+        self.assertIsNotNone(plot.lon)
+        self.assertIsNotNone(plot.lat)
+        self.assertIsNotNone(plot.area)
+
+        # Оборванный однострочный JSON (обрыв посреди объекта) должен отклоняться с откатом
+        clear_db(self.db_path)
+        truncated_path = self.root / "truncated_single_line.json"
+        truncated_path.write_text(minified_text[:-30], encoding="utf-8")
+        with patch("src.importer.JSON_READ_CHUNK_SIZE", 4096):
+            with self.assertRaises(DataValidationError) as ctx_trunc:
+                import_file(truncated_path, self.db_path)
+        self.assertIn("обрезан", str(ctx_trunc.exception).lower())
+        self.assertEqual(get_db_meta(self.db_path)["total_plots"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
