@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import logging
@@ -34,13 +35,17 @@ from src.importer import (
 )
 from src.models import PersonFilter, SearchQuery
 from src.parser import (
+    EPOISK_CEMETERY_SLUGS,
+    build_epoisk_map_url,
     build_urls,
+    cemetery_name_to_epoisk_slug,
     deduplicate_inscriptions,
     extract_geo_info,
     format_display_inscription,
     parse_inscription_line,
     parse_place_number,
     split_display_inscription,
+    split_inscription_cell,
 )
 from src.search import (
     _strip_flexion,
@@ -54,6 +59,33 @@ from src.web_app import create_http_server
 
 class ParserEdgeCasesTest(unittest.TestCase):
     """Проверка краевых случаев и аномалий входных данных из SPEC.md."""
+
+    def test_split_inscription_cell_semicolon(self) -> None:
+        """Склеенные через ';' надписи разных людей должны разбиваться на отдельные записи."""
+        self.assertEqual(
+            split_inscription_cell(
+                "Морозова Евгения Васильевна,04.03.1900,29.10.1977;"
+                "Кочнова Анна Васильевна,04.11.1897,30.03.1993"
+            ),
+            [
+                "Морозова Евгения Васильевна,04.03.1900,29.10.1977",
+                "Кочнова Анна Васильевна,04.11.1897,30.03.1993",
+            ],
+        )
+        self.assertEqual(
+            split_inscription_cell(
+                "Inscription:Пачина Н. Д.,год 1915,год 1995;"
+                "Исаев Алексей Никитич 27 лет,21.09.1921;"
+                "Исаев Никита Алексеевич 63 года,17.11.1924;\n\n"
+                "Inscription: ;Моткова П.;;"
+            ),
+            [
+                "Пачина Н. Д.,год 1915,год 1995",
+                "Исаев Алексей Никитич 27 лет,21.09.1921",
+                "Исаев Никита Алексеевич 63 года,17.11.1924",
+                "Моткова П.",
+            ],
+        )
 
     def test_commas_inside_fio_right_to_left(self) -> None:
         """Запятые внутри ФИО, инициалов и скобок не должны ломать разбор дат."""
@@ -263,7 +295,7 @@ class ImportMergeAndSearchTest(unittest.TestCase):
         )
         self.assertEqual(
             plot.nakarte_url,
-            "https://nakarte.me/#m=18/55.817819/37.646267&l=I",
+            "https://nakarte.me/#m=18/55.817819/37.646267&l=I&r=55.817819/37.646267/55.817819°%2037.646267°",
         )
         self.assertFalse(hasattr(plot, "dmr_url"))
         self.assertEqual(
@@ -1162,31 +1194,23 @@ class InputValidationTest(unittest.TestCase):
             self.assertIn("пуст", str(ctx.exception).lower())
 
     def test_2_archives_by_magic_bytes_and_extension(self) -> None:
-        """П.2: Архивы .zip (с датасетом внутри), .rar, .7z, .gz (включая переименованные в .xlsx/.csv)."""
-        # Обычный .zip с вложенным data-64023.csv
-        zip_path = self.root / "data-64023.csv.zip"
-        with zipfile.ZipFile(zip_path, "w") as zf:
-            zf.writestr("data-64023.csv", "global_id;Cemetery\n1;Алексеевское\n")
+        """П.2: Неподдерживаемые архивы (.rar, .7z) и пустые/битые .zip/.gz отклоняются."""
+        # .zip без файла данных внутри (только readme.txt)
+        empty_zip = self.root / "no_dataset.zip"
+        with zipfile.ZipFile(empty_zip, "w") as zf:
+            zf.writestr("readme.txt", "hello")
         with self.assertRaises(DataValidationError) as ctx_zip:
-            import_file(zip_path, self.db_path)
-        self.assertIn("нераспакованный zip-архив", str(ctx_zip.exception).lower())
-        self.assertIn("data-64023.csv", str(ctx_zip.exception))
+            import_file(empty_zip, self.db_path)
+        self.assertIn("zip", str(ctx_zip.exception).lower())
 
-        # Тот же .zip, но переименованный пользователем в .xlsx
-        disguised_zip = self.root / "disguised.xlsx"
-        disguised_zip.write_bytes(zip_path.read_bytes())
-        with self.assertRaises(DataValidationError) as ctx_dzip:
-            import_file(disguised_zip, self.db_path)
-        self.assertIn("data-64023.csv", str(ctx_dzip.exception))
-
-        # .rar, .7z, .gz (как со своим расширением, так и переименованные в .xlsx / .csv)
+        # .rar, .7z и битый .gz (как со своим расширением, так и переименованные)
         archive_cases = [
             ("dump.rar", b"Rar!\x1a\x07\x00\xcf\x90s\x00\x00\x0d", "rar"),
             ("renamed_rar.xlsx", b"Rar!\x1a\x07\x01\x00\x12\x34", "rar"),
             ("dump.7z", b"7z\xbc\xaf\x27\x1c\x00\x04\x00\x00", "7-zip"),
             ("renamed_7z.csv", b"7z\xbc\xaf\x27\x1c\x00\x04\x00\x00", "7-zip"),
-            ("dump.gz", b"\x1f\x8b\x08\x00\x00\x00\x00\x00", "gzip"),
-            ("renamed_gz.json", b"\x1f\x8b\x08\x00\x00\x00\x00\x00", "gzip"),
+            ("broken.gz", b"\x1f\x8b\x08\x00\x00\x00\x00\x00", "gzip"),
+            ("renamed_broken_gz.json", b"\x1f\x8b\x08\x00\x00\x00\x00\x00", "gzip"),
         ]
         for fname, magic_bytes, expected_token in archive_cases:
             p = self.root / fname
@@ -1194,6 +1218,97 @@ class InputValidationTest(unittest.TestCase):
             with self.assertRaises(DataValidationError) as ctx_arc:
                 import_file(p, self.db_path)
             self.assertIn(expected_token, str(ctx_arc.exception).lower())
+
+    def test_9_zip_and_gz_streaming_import_and_auto_compress(self) -> None:
+        """П.9: Потоковый импорт из .zip (JSON/CSV/XML/XLSX) и .gz, автосжатие текстовых загрузок в .zip."""
+        # 1. JSON внутри .zip (+ служебный __MACOSX и дата в имени внутреннего файла)
+        json_payload = json.dumps(
+            [
+                {
+                    "global_id": 9001001,
+                    "Cemetery": "Алексеевское",
+                    "PlaceNumber": "ЗИ/002/1/10",
+                    "GraveType": "захоронение гробом в землю",
+                    "HasTombstone": "да",
+                    "Inscription": [
+                        {"Inscription": "Петров Иван Иванович,01.01.1920,02.02.1990"}
+                    ],
+                }
+            ],
+            ensure_ascii=False,
+        ).encode("utf-8")
+        zip_json = self.root / "backup_2026-01-01.zip"
+        with zipfile.ZipFile(zip_json, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("__MACOSX/._data-64023-2025-10-04.json", b"garbage")
+            zf.writestr("data-64023-2025-10-04.json", json_payload)
+        # Дата из имени файла внутри архива (2025-10-04) приоритетнее имени архива (2026-01-01)
+        self.assertEqual(detect_source_date(zip_json), "2025-10-04")
+        stats_zj = import_file(zip_json, self.db_path)
+        self.assertEqual(stats_zj.plots_inserted, 1)
+
+        # 2. CSV внутри .gz (.csv.gz)
+        csv_bytes = (
+            "global_id;Cemetery;PlaceNumber;GraveType;HasTombstone;Inscription\n"
+            "9001002;Ваганьковское;ЗИ/017/2/5;захоронение гробом в землю;да;"
+            "Inscription:Сидорова Анна Петровна,год 1930,год 2005\n"
+        ).encode("utf-8")
+        gz_csv = self.root / "data-64023-2025-10-05.csv.gz"
+        with gzip.open(gz_csv, "wb") as gf:
+            gf.write(csv_bytes)
+        self.assertEqual(detect_source_date(gz_csv), "2025-10-05")
+        stats_gc = import_file(gz_csv, self.db_path)
+        self.assertEqual(stats_gc.plots_inserted, 1)
+
+        # 3. XML внутри .gz (.xml.gz)
+        xml_bytes = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            "<rows><row>"
+            "<global_id>9001003</global_id>"
+            "<Cemetery>Новодевичье</Cemetery>"
+            "<PlaceNumber>ЗИ/078/3/1</PlaceNumber>"
+            "<GraveType>захоронение урной в землю</GraveType>"
+            "<HasTombstone>да</HasTombstone>"
+            "<Inscription>Иванов Пётр Сергеевич,год 1910,год 1980</Inscription>"
+            "</row></rows>"
+        ).encode("utf-8")
+        gz_xml = self.root / "dump.xml.gz"
+        with gzip.open(gz_xml, "wb") as gf:
+            gf.write(xml_bytes)
+        stats_gx = import_file(gz_xml, self.db_path)
+        self.assertEqual(stats_gx.plots_inserted, 1)
+
+        # 4. Автосжатие несжатого JSON в детерминированный .zip при загрузке в input/
+        in_dir = self.root / "in_auto"
+        tmp_dir = self.root / "tmp_auto"
+        saved_path, sha1, is_dup1 = save_uploaded_stream_to_input(
+            io.BytesIO(json_payload),
+            len(json_payload),
+            "data-64023-2025-10-04.json",
+            in_dir,
+            tmp_dir,
+        )
+        self.assertFalse(is_dup1)
+        self.assertEqual(saved_path.name, "data-64023-2025-10-04.zip")
+        self.assertTrue(zipfile.is_zipfile(saved_path))
+        self.assertEqual(validate_source_file(saved_path), "json")
+
+        # Повторная загрузка того же несжатого JSON распознаётся как дубликат
+        saved_path2, sha2, is_dup2 = save_uploaded_stream_to_input(
+            io.BytesIO(json_payload),
+            len(json_payload),
+            "data-64023-2025-10-04.json",
+            in_dir,
+            tmp_dir,
+        )
+        self.assertTrue(is_dup2)
+        self.assertEqual(saved_path2, saved_path)
+        self.assertEqual(sha2, sha1)
+
+        # Список файлов в input/ видит .zip и .gz
+        sources = list_input_sources(in_dir, self.db_path)
+        self.assertEqual(
+            [f["file_name"] for f in sources["files"]], ["data-64023-2025-10-04.zip"]
+        )
 
     def test_3_xls_pdf_and_html_disguised_as_datasets(self) -> None:
         """П.3: Старый Excel .xls (OLE2), .pdf и сохранённая веб-страница .html (в т.ч. под чужим расширением)."""
@@ -1546,6 +1661,50 @@ class InputValidationTest(unittest.TestCase):
                 import_file(truncated_path, self.db_path)
         self.assertIn("обрезан", str(ctx_trunc.exception).lower())
         self.assertEqual(get_db_meta(self.db_path)["total_plots"], 0)
+
+
+class EpoiskMapUrlTest(unittest.TestCase):
+    """Проверка явного справочника URL-слагов схем кладбищ epoisk.ru."""
+
+    def test_arkhangelskoe_and_special_slugs(self) -> None:
+        """Архангельское/Николо-Архангельское и кладбища с х/щ/точками дают точные URL epoisk.ru."""
+        expected_na = (
+            "https://epoisk.ru/burmsk/cemetery/"
+            "nikolo-arhangelskoe-tsentralnoe-nikolo-arhangelskoe-vostochnoe/map/?gid=12345"
+        )
+        for name in (
+            "Архангельское",
+            "  АРХАНГЕЛЬСКОЕ  ",
+            "Архангельское (Центральное)",
+            "Архангельское (Восточное)",
+            "Николо-Архангельское",
+            "Николо-Архангельское (Центральное)",
+            "Николо-Архангельское (Восточное)",
+            "Николо-Архангельское (Центральное), Николо-Архангельское (Восточное)",
+        ):
+            self.assertEqual(build_epoisk_map_url(12345, name), expected_na)
+
+        self.assertEqual(cemetery_name_to_epoisk_slug("Химкинское"), "himkinskoe")
+        self.assertEqual(cemetery_name_to_epoisk_slug("Хованское (Центральное)"), "hovanskoe-tsentralnoe")
+        self.assertEqual(cemetery_name_to_epoisk_slug("Щербинское"), "scherbinskoe")
+        self.assertEqual(cemetery_name_to_epoisk_slug("Товарищево-1"), "tovarischevo-1")
+        self.assertEqual(
+            cemetery_name_to_epoisk_slug("Никольское (п.Вороновское)"),
+            "nikolskoe-pvoronovskoe",
+        )
+        self.assertEqual(
+            cemetery_name_to_epoisk_slug("Ивановское (п.Сосенское)"),
+            "ivanovskoe-psosenskoe",
+        )
+
+    def test_unknown_cemetery_returns_none_and_dict_keys_are_normalized(self) -> None:
+        """Неизвестные кладбища возвращают None, а ключи/значения справочника нормализованы."""
+        self.assertIsNone(build_epoisk_map_url(12345, "Несуществующее кладбище"))
+        self.assertIsNone(build_epoisk_map_url(12345, ""))
+        self.assertIsNone(build_epoisk_map_url(12345, None))
+        for key, slug in EPOISK_CEMETERY_SLUGS.items():
+            self.assertEqual(key, " ".join(key.strip().lower().split()))
+            self.assertRegex(slug, r"^[a-z0-9-]+$")
 
 
 if __name__ == "__main__":
