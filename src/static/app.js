@@ -366,6 +366,8 @@ function updateImportActivity(parts, st) {
   if (st.phase === "uploading") {
     pct = st.bytes_total ? Math.min(100, Math.round((st.bytes_received / st.bytes_total) * 100)) : 0;
     label = `Файл передаётся в приложение — ${pct}%`;
+  } else if (st.phase === "compressing") {
+    label = "Сжатие файла в архив (.zip) для хранения";
   } else if (st.phase === "hashing") {
     label = "Проверка файла";
     timerLabel = formatDuration(st.phase_elapsed_sec);
@@ -501,6 +503,9 @@ function renderImportStatus(st) {
   if (st.phase === "uploading") {
     phaseLabel = "Загрузка файла";
     subNoteHtml = `<div style="margin-top: 6px;">Передано в папку <code>input/</code>: ${formatBytes(st.bytes_received)} из ${formatBytes(st.bytes_total)}</div>`;
+  } else if (st.phase === "compressing") {
+    phaseLabel = "Сжатие в архив";
+    subNoteHtml = `<div style="margin-top: 6px;">Упаковка текстовой выгрузки в <code>.zip</code> для экономии места в папке <code>input/</code></div>`;
   } else if (st.phase === "hashing") {
     phaseLabel = "Проверка файла";
     subNoteHtml = `<div style="margin-top: 6px;">Вычисление контрольной суммы SHA-256 и проверка дубликатов</div>`;
@@ -611,7 +616,7 @@ async function loadSources() {
 
     const files = data.files || [];
     if (files.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" style="color: var(--muted-fg);">В папке <code>input/</code> пока нет файлов (.xlsx, .json, .csv, .xml). Выберите файл выше, чтобы добавить его.</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="6" style="color: var(--muted-fg);">В папке <code>input/</code> пока нет файлов (.xlsx, .json, .csv, .xml, .zip, .gz). Выберите файл выше, чтобы добавить его.</td></tr>`;
       return;
     }
 
@@ -1505,12 +1510,12 @@ async function uploadFileAndImport(file) {
     return;
   }
   const ext = (file.name.includes(".") ? file.name.split(".").pop() : "").toLowerCase();
-  if (["zip", "rar", "7z", "gz", "tgz", "tar", "bz2", "xz"].includes(ext)) {
+  if (["rar", "7z", "tgz", "tar", "bz2", "xz"].includes(ext) || file.name.toLowerCase().endsWith(".tar.gz")) {
     renderImportStatus({
       running: false,
       phase: "error",
       file_name: file.name,
-      error: `Файл «${file.name}» является архивом (.${ext}). Пожалуйста, сначала распакуйте архив на компьютере и выберите находящийся внутри файл (.xlsx, .csv, .json или .xml).`
+      error: `Файл «${file.name}» является неподдерживаемым архивом (.${ext}). Поддерживаются архивы .zip и .gz либо распакованные файлы .xlsx, .csv, .json, .xml.`
     });
     return;
   }
@@ -1541,12 +1546,12 @@ async function uploadFileAndImport(file) {
     });
     return;
   }
-  if (!["xlsx", "json", "csv", "xml"].includes(ext)) {
+  if (!["xlsx", "json", "csv", "xml", "zip", "gz"].includes(ext)) {
     renderImportStatus({
       running: false,
       phase: "error",
       file_name: file.name,
-      error: `Формат файла «${file.name}» не поддерживается. Поддерживаются только файлы выгрузок .xlsx, .json, .csv или .xml.`
+      error: `Формат файла «${file.name}» не поддерживается. Поддерживаются файлы выгрузок .xlsx, .json, .csv, .xml (в том числе в архивах .zip и .gz).`
     });
     return;
   }
@@ -1615,7 +1620,7 @@ document.getElementById("uploadAndImportBtn").addEventListener("click", async ()
       running: false,
       phase: "error",
       file_name: "",
-      error: "Пожалуйста, выберите файл на компьютере (.xlsx, .json, .csv или .xml) или перетащите его в окно браузера."
+      error: "Пожалуйста, выберите файл на компьютере (.xlsx, .json, .csv, .xml, .zip или .gz) или перетащите его в окно браузера."
     });
     return;
   }

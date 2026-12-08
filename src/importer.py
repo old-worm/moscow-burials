@@ -7,13 +7,17 @@ from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
 import functools
+import gzip
 import hashlib
+import io
 import json
 import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import tempfile
 import threading
 import time
 from typing import Any, BinaryIO
@@ -43,7 +47,10 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 2000
 JSON_READ_CHUNK_SIZE = 256 * 1024
 JSON_MAX_BUFFER_SIZE = 16 * 1024 * 1024
-SUPPORTED_SOURCE_EXTS = frozenset({".xlsx", ".json", ".csv", ".xml"})
+RAW_SOURCE_EXTS = frozenset({".xlsx", ".json", ".csv", ".xml"})
+ARCHIVE_SOURCE_EXTS = frozenset({".zip", ".gz"})
+SUPPORTED_SOURCE_EXTS = RAW_SOURCE_EXTS | ARCHIVE_SOURCE_EXTS
+COMPRESSIBLE_FORMATS = frozenset({"json", "csv", "xml"})
 FILENAME_DMY_RE = re.compile(r"(?<!\d)(\d{2})\.(\d{2})\.(20\d{2})(?!\d)")
 FILENAME_YMD_RE = re.compile(r"(?<!\d)(20\d{2})-(\d{2})-(\d{2})(?!\d)")
 ISO_DATE_PREFIX_RE = re.compile(r"^(20\d{2}-\d{2}-\d{2})")
@@ -162,50 +169,58 @@ def _normalize_header_name(raw_name: str) -> str:
     return cleaned
 
 
-def validate_source_file(
-    file_path: str | Path,
-    display_name: str | None = None,
-) -> str:
-    """Проверяет существование, непустоту и сигнатуру формата входного файла (Фаза 1).
+def _is_xlsx_namelist(names: list[str]) -> bool:
+    """Проверяет, содержит ли список записей ZIP листы таблицы Excel (.xlsx)."""
+    return any(
+        n.startswith("xl/worksheets/sheet") and n.endswith(".xml") for n in names
+    )
 
-    Распознаёт неподдерживаемые архивы (.rar, .7z, .gz, нераспакованный .zip),
-    старый формат Excel 97–2003 (.xls), документы PDF, сохранённые веб-страницы HTML
-    и повреждённые ZIP/XLSX-контейнеры.
+
+def _find_zip_dataset_member(zf: zipfile.ZipFile) -> str | None:
+    """Находит внутри ZIP-архива файл выгрузки (.xlsx, .json, .csv, .xml).
+
+    Пропускает каталоги, служебную папку __MACOSX/ и скрытые файлы (._*).
+    Если подходящих файлов несколько, выбирает самый крупный.
 
     Args:
-        file_path: Путь к проверяемому файлу на диске.
-        display_name: Отображаемое имя файла для сообщений об ошибках (если отличается от имени пути).
+        zf: Открытый ZIP-архив.
 
     Returns:
-        Строковый код распознанного формата: 'xlsx', 'json', 'csv' или 'xml'.
+        Имя записи внутри архива либо None, если подходящих файлов нет.
+    """
+    candidates: list[zipfile.ZipInfo] = []
+    for info in zf.infolist():
+        if info.is_dir() or info.filename.endswith("/"):
+            continue
+        parts = Path(info.filename).parts
+        if any(p == "__MACOSX" or p.startswith(".") for p in parts):
+            continue
+        if Path(info.filename).suffix.lower() in RAW_SOURCE_EXTS:
+            candidates.append(info)
+    if not candidates:
+        return None
+    candidates.sort(key=lambda i: (-i.file_size, i.filename))
+    return candidates[0].filename
+
+
+def _detect_raw_format(head: bytes, name: str, suffix: str) -> str:
+    """Определяет формат несжатого потока данных по начальным байтам и имени файла.
+
+    Args:
+        head: Начальный блок байт (до 4096 байт).
+        name: Отображаемое имя файла для сообщений об ошибках.
+        suffix: Расширение файла в нижнем регистре (например, '.json').
+
+    Returns:
+        Строковый код формата: 'json', 'csv' или 'xml'.
 
     Raises:
-        DataValidationError: Если файл отсутствует, пуст, повреждён или имеет неподдерживаемый формат.
+        DataValidationError: Если формат не поддерживается или файл повреждён/пуст.
     """
-    path = Path(file_path)
-    name = (display_name or path.name).strip() or path.name
-    if not path.is_file():
-        raise DataValidationError(f"Файл не найден: «{name}».")
-
-    try:
-        st_size = path.stat().st_size
-        with path.open("rb") as f:
-            head = f.read(4096)
-            is_all_ws = head.lstrip(b"\xef\xbb\xbf\xff\xfe\xfe\xff").strip() == b""
-            if is_all_ws and st_size > 4096:
-                while chunk := f.read(65536):
-                    if chunk.strip():
-                        is_all_ws = False
-                        break
-    except OSError as exc:
-        raise DataValidationError(f"Не удалось прочитать файл «{name}»: {exc}") from exc
-
-    if st_size == 0 or is_all_ws:
+    if not head or head.lstrip(b"\xef\xbb\xbf\xff\xfe\xfe\xff").strip() == b"":
         raise DataValidationError(
-            f"Файл «{name}» пуст (0 байт). Скачайте полный файл выгрузки (.xlsx, .csv, .json или .xml)."
+            f"Файл «{name}» пуст (0 байт). Скачайте полный файл выгрузки (.xlsx, .csv, .json, .xml, .zip или .gz)."
         )
-
-    suffix = Path(name).suffix.lower() or path.suffix.lower()
 
     if head.startswith(b"Rar!\x1a\x07") or suffix == ".rar":
         raise DataValidationError(
@@ -219,9 +234,10 @@ def validate_source_file(
             f"находящийся внутри файл (.xlsx, .csv, .json или .xml)."
         )
 
-    if head.startswith(b"\x1f\x8b") or suffix == ".gz":
+    if len(head) > 262 and head[257:262] == b"ustar":
         raise DataValidationError(
-            f"Файл «{name}» сжат в формат GZIP (.gz). Распакуйте архив перед импортом."
+            f"Файл «{name}» является архивом TAR (.tar.gz). Распакуйте архив и загрузите "
+            f"находящийся внутри файл (.xlsx, .csv, .json или .xml)."
         )
 
     if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") or suffix == ".xls":
@@ -246,45 +262,6 @@ def validate_source_file(
             f"Скачайте сам файл выгрузки (.xlsx, .csv, .json или .xml), а не веб-страницу."
         )
 
-    is_pk_magic = head.startswith((b"PK\x03\x04", b"PK\x05\x06"))
-    if is_pk_magic or suffix in (".zip", ".xlsx"):
-        try:
-            with zipfile.ZipFile(path, "r") as zf:
-                names = zf.namelist()
-        except (zipfile.BadZipFile, EOFError, zlib.error, OSError) as exc:
-            raise DataValidationError(
-                f"Файл «{name}» повреждён или скачан не полностью "
-                f"(ошибка чтения ZIP-контейнера XLSX). Проверьте размер файла и скачайте его заново."
-            ) from exc
-
-        sheet_names = [
-            n
-            for n in names
-            if n.startswith("xl/worksheets/sheet") and n.endswith(".xml")
-        ]
-        if sheet_names:
-            return "xlsx"
-
-        inner_datasets = [
-            Path(n).name
-            for n in names
-            if not n.endswith("/") and Path(n).suffix.lower() in SUPPORTED_SOURCE_EXTS
-        ]
-        if inner_datasets:
-            listed = ", ".join(inner_datasets[:5])
-            raise DataValidationError(
-                f"Файл «{name}» — это нераспакованный ZIP-архив (внутри: {listed}). "
-                f"Распакуйте архив и импортируйте файл данных напрямую."
-            )
-        if suffix == ".xlsx" and "xl/workbook.xml" in names:
-            raise DataValidationError(
-                f"В файле XLSX «{name}» не найдено ни одного листа с данными."
-            )
-        raise DataValidationError(
-            f"Файл «{name}» является ZIP-архивом (или документом Office), "
-            f"но не содержит таблиц Excel (.xlsx)."
-        )
-
     if suffix == ".json":
         return "json"
     if suffix == ".csv":
@@ -307,8 +284,249 @@ def validate_source_file(
 
     raise DataValidationError(
         f"Не удалось определить формат файла «{name}». "
-        f"Поддерживаются файлы выгрузок .xlsx, .csv, .json и .xml."
+        f"Поддерживаются файлы выгрузок .xlsx, .csv, .json, .xml (в том числе в архивах .zip и .gz)."
     )
+
+
+def _strip_gz_suffix(name: str) -> str:
+    """Возвращает расширение файла перед .gz (например, '.json' для 'dump.json.gz')."""
+    p = Path(name)
+    if p.suffix.lower() == ".gz":
+        return Path(p.stem).suffix.lower()
+    return p.suffix.lower()
+
+
+@contextmanager
+def _open_source_binary(path: Path, display_name: str) -> Iterator[BinaryIO]:
+    """Открывает бинарный поток данных напрямую из файла, .zip или .gz без распаковки на диск.
+
+    Args:
+        path: Путь к входному файлу на диске.
+        display_name: Отображаемое имя файла для сообщений об ошибках.
+
+    Yields:
+        Бинарный поток с содержимым файла данных.
+    """
+    with path.open("rb") as probe:
+        magic = probe.read(4)
+
+    if magic.startswith(b"\x1f\x8b"):
+        with gzip.open(path, "rb") as gz_f:
+            yield gz_f  # type: ignore[misc]
+        return
+
+    if magic.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        with zipfile.ZipFile(path, "r") as zf:
+            if not _is_xlsx_namelist(zf.namelist()):
+                member = _find_zip_dataset_member(zf)
+                if member is None:
+                    raise DataValidationError(
+                        f"ZIP-архив «{display_name}» не содержит файла данных (.xlsx, .json, .csv или .xml)."
+                    )
+                with zf.open(member, "r") as inner_f:
+                    yield inner_f  # type: ignore[misc]
+                return
+
+    with path.open("rb") as raw_f:
+        yield raw_f
+
+
+@contextmanager
+def _open_source_text(
+    path: Path,
+    display_name: str,
+    encoding: str,
+    newline: str | None = None,
+) -> Iterator[io.TextIOWrapper]:
+    """Открывает текстовый поток данных напрямую из файла, .zip или .gz."""
+    with _open_source_binary(path, display_name) as raw_f:
+        with io.TextIOWrapper(raw_f, encoding=encoding, newline=newline) as text_f:
+            yield text_f
+
+
+@contextmanager
+def _open_xlsx_zipfile(path: Path, display_name: str) -> Iterator[zipfile.ZipFile]:
+    """Открывает XLSX-книгу как ZipFile (напрямую, из внешнего .zip или из .xlsx.gz).
+
+    Args:
+        path: Путь к файлу .xlsx, .zip (с .xlsx внутри) или .xlsx.gz.
+        display_name: Отображаемое имя файла для сообщений об ошибках.
+
+    Yields:
+        Объект zipfile.ZipFile для чтения листов XLSX.
+    """
+    with path.open("rb") as probe:
+        magic = probe.read(4)
+
+    if magic.startswith(b"\x1f\x8b"):
+        with tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024) as tmp_f:
+            with gzip.open(path, "rb") as gz_f:
+                shutil.copyfileobj(gz_f, tmp_f, length=65536)
+            tmp_f.seek(0)
+            with zipfile.ZipFile(tmp_f, "r") as zf:
+                yield zf
+        return
+
+    with zipfile.ZipFile(path, "r") as outer_zf:
+        if _is_xlsx_namelist(outer_zf.namelist()):
+            yield outer_zf
+            return
+        member = _find_zip_dataset_member(outer_zf)
+        if member is None:
+            raise DataValidationError(
+                f"ZIP-архив «{display_name}» не содержит таблицы Excel (.xlsx)."
+            )
+        with outer_zf.open(member, "r") as inner_f:
+            with zipfile.ZipFile(inner_f, "r") as inner_zf:
+                yield inner_zf
+
+
+def validate_source_file(
+    file_path: str | Path,
+    display_name: str | None = None,
+) -> str:
+    """Проверяет существование, непустоту и сигнатуру формата входного файла (Фаза 1).
+
+    Поддерживает прямые файлы (.xlsx, .json, .csv, .xml), а также архивы .zip и .gz
+    (с проверкой содержимого внутри архива без распаковки на диск). Распознаёт
+    неподдерживаемые архивы (.rar, .7z, .tar.gz), старый Excel (.xls), PDF и HTML.
+
+    Args:
+        file_path: Путь к проверяемому файлу на диске.
+        display_name: Отображаемое имя файла для сообщений об ошибках (если отличается от имени пути).
+
+    Returns:
+        Строковый код распознанного формата данных: 'xlsx', 'json', 'csv' или 'xml'.
+
+    Raises:
+        DataValidationError: Если файл отсутствует, пуст, повреждён или имеет неподдерживаемый формат.
+    """
+    path = Path(file_path)
+    name = (display_name or path.name).strip() or path.name
+    if not path.is_file():
+        raise DataValidationError(f"Файл не найден: «{name}».")
+
+    try:
+        st_size = path.stat().st_size
+        with path.open("rb") as f:
+            head = f.read(4096)
+            is_all_ws = head.lstrip(b"\xef\xbb\xbf\xff\xfe\xfe\xff").strip() == b""
+            if is_all_ws and st_size > 4096:
+                while chunk := f.read(65536):
+                    if chunk.strip():
+                        is_all_ws = False
+                        break
+    except OSError as exc:
+        raise DataValidationError(f"Не удалось прочитать файл «{name}»: {exc}") from exc
+
+    if st_size == 0 or is_all_ws:
+        raise DataValidationError(
+            f"Файл «{name}» пуст (0 байт). Скачайте полный файл выгрузки (.xlsx, .csv, .json, .xml, .zip или .gz)."
+        )
+
+    suffix = Path(name).suffix.lower() or path.suffix.lower()
+
+    if head.startswith(b"Rar!\x1a\x07") or suffix == ".rar":
+        raise DataValidationError(
+            f"Файл «{name}» является архивом RAR. Распакуйте архив и загрузите "
+            f"находящийся внутри файл (.xlsx, .csv, .json или .xml)."
+        )
+
+    if head.startswith(b"7z\xbc\xaf\x27\x1c") or suffix == ".7z":
+        raise DataValidationError(
+            f"Файл «{name}» является архивом 7-Zip (.7z). Распакуйте архив и загрузите "
+            f"находящийся внутри файл (.xlsx, .csv, .json или .xml)."
+        )
+
+    if head.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1") or suffix == ".xls":
+        raise DataValidationError(
+            f"Файл «{name}» имеет устаревший бинарный формат Excel 97–2003 (.xls). "
+            f"Пересохраните его в Excel в формате «Книга Excel (.xlsx)» или «CSV (разделители — запятые)»."
+        )
+
+    if head.startswith(b"%PDF-") or suffix == ".pdf":
+        raise DataValidationError(
+            f"Файл «{name}» является документом PDF, а не таблицей данных. "
+            f"Загрузите выгрузку в формате .xlsx, .csv, .json или .xml."
+        )
+
+    head_2k_lower = head[:2048].lower()
+    if suffix in (".html", ".htm") or any(
+        marker in head_2k_lower
+        for marker in (b"<!doctype html", b"<html", b"<head>", b"<body")
+    ):
+        raise DataValidationError(
+            f"Файл «{name}» является сохранённой веб-страницей (HTML), а не файлом данных. "
+            f"Скачайте сам файл выгрузки (.xlsx, .csv, .json или .xml), а не веб-страницу."
+        )
+
+    if head.startswith(b"\x1f\x8b") or suffix == ".gz":
+        try:
+            with gzip.open(path, "rb") as gz_f:
+                inner_head = gz_f.read(4096)
+        except (gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
+            raise DataValidationError(
+                f"Архив GZIP «{name}» повреждён или скачан не полностью: {exc}"
+            ) from exc
+        if inner_head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+            try:
+                with _open_xlsx_zipfile(path, name) as zf:
+                    if _is_xlsx_namelist(zf.namelist()):
+                        return "xlsx"
+            except (zipfile.BadZipFile, gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
+                raise DataValidationError(
+                    f"Файл внутри GZIP «{name}» повреждён: {exc}"
+                ) from exc
+            raise DataValidationError(
+                f"Архив GZIP «{name}» содержит ZIP-файл, но не таблицу Excel (.xlsx)."
+            )
+        inner_suffix = _strip_gz_suffix(name)
+        return _detect_raw_format(inner_head, name, inner_suffix)
+
+    is_pk_magic = head.startswith((b"PK\x03\x04", b"PK\x05\x06"))
+    if is_pk_magic or suffix in (".zip", ".xlsx"):
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                names = zf.namelist()
+                if _is_xlsx_namelist(names):
+                    return "xlsx"
+
+                member = _find_zip_dataset_member(zf)
+                if member is not None:
+                    member_suffix = Path(member).suffix.lower()
+                    with zf.open(member, "r") as inner_f:
+                        inner_head = inner_f.read(4096)
+                    if member_suffix == ".xlsx" or inner_head.startswith(
+                        (b"PK\x03\x04", b"PK\x05\x06")
+                    ):
+                        with zf.open(member, "r") as inner_xlsx_f:
+                            with zipfile.ZipFile(inner_xlsx_f, "r") as inner_zf:
+                                if _is_xlsx_namelist(inner_zf.namelist()):
+                                    return "xlsx"
+                        raise DataValidationError(
+                            f"В файле XLSX «{Path(member).name}» внутри архива «{name}» не найдено ни одного листа с данными."
+                        )
+                    return _detect_raw_format(
+                        inner_head, f"{name} → {Path(member).name}", member_suffix
+                    )
+        except DataValidationError:
+            raise
+        except (zipfile.BadZipFile, EOFError, zlib.error, OSError) as exc:
+            raise DataValidationError(
+                f"Файл «{name}» повреждён или скачан не полностью "
+                f"(ошибка чтения ZIP-контейнера). Проверьте размер файла и скачайте его заново."
+            ) from exc
+
+        if suffix == ".xlsx" and "xl/workbook.xml" in names:
+            raise DataValidationError(
+                f"В файле XLSX «{name}» не найдено ни одного листа с данными."
+            )
+        raise DataValidationError(
+            f"Файл «{name}» является ZIP-архивом (или документом Office), "
+            f"но не содержит файла выгрузки (.xlsx, .json, .csv или .xml)."
+        )
+
+    return _detect_raw_format(head, name, suffix)
 
 
 def _is_valid_source_date(date_str: str) -> bool:
@@ -340,17 +558,22 @@ def _strip_xml_ns(tag: str) -> str:
     return tag.split("}", 1)[1] if "}" in tag else tag
 
 
-def _detect_file_encoding(path: Path, sample_size: int = 65536) -> str:
-    """Определяет кодировку текстового файла по начальному блоку байт.
+def _detect_file_encoding(
+    path: Path,
+    sample_size: int = 65536,
+    display_name: str | None = None,
+) -> str:
+    """Определяет кодировку текстового файла (включая .zip и .gz) по начальному блоку байт.
 
     Args:
         path: Путь к проверяемому файлу.
         sample_size: Размер читаемого образца в байтах (по умолчанию 64 КБ).
+        display_name: Отображаемое имя файла для сообщений об ошибках.
 
     Returns:
         Название подходящей кодировки ('utf-16', 'utf-8-sig', 'utf-8' или 'cp1251').
     """
-    with path.open("rb") as bf:
+    with _open_source_binary(path, display_name or path.name) as bf:
         sample = bf.read(sample_size)
     if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
         return "utf-16"
@@ -424,45 +647,8 @@ def _build_plot_record(
     )
 
 
-def detect_source_date(file_path: str | Path) -> str | None:
-    """Определяет дату актуальности файла данных из метаданных XLSX или имени файла.
-
-    Приоритеты:
-      1. Внутренние метаданные docProps/core.xml (<dcterms:created> / <dcterms:modified>).
-      2. Дата упаковки листа xl/worksheets/sheet1.xml внутри ZIP-архива XLSX.
-      3. Явная дата в имени файла (ДД.ММ.ГГГГ или ГГГГ-ММ-ДД, исключая заглушку 2999-01-01).
-
-    Args:
-        file_path: Путь к файлу источника.
-
-    Returns:
-        Строка даты в формате 'YYYY-MM-DD' или None, если дата не указана.
-    """
-    path = Path(file_path)
-    if path.is_file() and (path.suffix.lower() == ".xlsx" or zipfile.is_zipfile(path)):
-        try:
-            with zipfile.ZipFile(path, "r") as zf:
-                if "docProps/core.xml" in zf.namelist():
-                    core_xml = zf.read("docProps/core.xml").decode(
-                        "utf-8", errors="ignore"
-                    )
-                    root = ET.fromstring(core_xml)
-                    for elem in root.iter():
-                        if _strip_xml_ns(elem.tag) in ("created", "modified"):
-                            text = (elem.text or "").strip()
-                            m = ISO_DATE_PREFIX_RE.match(text)
-                            if m and _is_valid_source_date(m.group(1)):
-                                return m.group(1)
-                for info in zf.infolist():
-                    if info.filename.startswith("xl/worksheets/sheet"):
-                        y, mo, d = info.date_time[:3]
-                        candidate = f"{y:04d}-{mo:02d}-{d:02d}"
-                        if _is_valid_source_date(candidate):
-                            return candidate
-        except (zipfile.BadZipFile, ET.ParseError, OSError):
-            pass
-
-    fname = path.name
+def _extract_date_from_filename(fname: str) -> str | None:
+    """Извлекает дату ДД.ММ.ГГГГ или ГГГГ-ММ-ДД из имени файла."""
     for m_dmy in FILENAME_DMY_RE.finditer(fname):
         d_s, m_s, y_s = m_dmy.group(1), m_dmy.group(2), m_dmy.group(3)
         candidate = f"{y_s}-{m_s}-{d_s}"
@@ -476,6 +662,84 @@ def detect_source_date(file_path: str | Path) -> str | None:
             return candidate
 
     return None
+
+
+def _extract_date_from_xlsx_zip(zf: zipfile.ZipFile) -> str | None:
+    """Извлекает дату создания/изменения из метаданных XLSX (core.xml или sheet*.xml)."""
+    if "docProps/core.xml" in zf.namelist():
+        core_xml = zf.read("docProps/core.xml").decode("utf-8", errors="ignore")
+        root = ET.fromstring(core_xml)
+        for elem in root.iter():
+            if _strip_xml_ns(elem.tag) in ("created", "modified"):
+                text = (elem.text or "").strip()
+                m = ISO_DATE_PREFIX_RE.match(text)
+                if m and _is_valid_source_date(m.group(1)):
+                    return m.group(1)
+    for info in zf.infolist():
+        if info.filename.startswith("xl/worksheets/sheet"):
+            y, mo, d = info.date_time[:3]
+            candidate = f"{y:04d}-{mo:02d}-{d:02d}"
+            if _is_valid_source_date(candidate):
+                return candidate
+    return None
+
+
+@functools.lru_cache(maxsize=256)
+def _detect_source_date_cached(
+    path_str: str, size: int, mtime_ns: int
+) -> str | None:
+    """Кешируемая реализация detect_source_date (инвалидируется по size/mtime_ns)."""
+    del size, mtime_ns
+    path = Path(path_str)
+    inner_member: str | None = None
+    if path.is_file() and (
+        path.suffix.lower() in (".xlsx", ".zip") or zipfile.is_zipfile(path)
+    ):
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                if _is_xlsx_namelist(zf.namelist()):
+                    found = _extract_date_from_xlsx_zip(zf)
+                    if found:
+                        return found
+                else:
+                    inner_member = _find_zip_dataset_member(zf)
+                    if inner_member and Path(inner_member).suffix.lower() == ".xlsx":
+                        with zf.open(inner_member, "r") as inner_f:
+                            with zipfile.ZipFile(inner_f, "r") as inner_zf:
+                                found = _extract_date_from_xlsx_zip(inner_zf)
+                                if found:
+                                    return found
+        except (zipfile.BadZipFile, ET.ParseError, OSError):
+            pass
+
+    if inner_member:
+        found_inner = _extract_date_from_filename(Path(inner_member).name)
+        if found_inner:
+            return found_inner
+
+    return _extract_date_from_filename(path.name)
+
+
+def detect_source_date(file_path: str | Path) -> str | None:
+    """Определяет дату актуальности файла данных (включая .zip и .gz).
+
+    Приоритеты (от самого надёжного источника к запасному):
+      1. Внутренние метаданные XLSX (docProps/core.xml → xl/worksheets/sheet*.xml) —
+         как для обычного .xlsx, так и для .xlsx внутри .zip.
+      2. Для .zip-архива — дата в имени файла данных внутри архива.
+      3. Дата в имени самого файла/архива (ДД.ММ.ГГГГ → ГГГГ-ММ-ДД, исключая 2999-01-01).
+
+    Args:
+        file_path: Путь к файлу источника.
+
+    Returns:
+        Строка даты в формате 'YYYY-MM-DD' или None, если дата не указана.
+    """
+    path = Path(file_path)
+    if path.is_file():
+        st = path.stat()
+        return _detect_source_date_cached(str(path.resolve()), st.st_size, st.st_mtime_ns)
+    return _extract_date_from_filename(path.name)
 
 
 def compute_file_sha256(
@@ -599,7 +863,7 @@ def iter_xlsx_plots(
 
     plots_yielded = 0
     try:
-        with zipfile.ZipFile(path, "r") as zf:
+        with _open_xlsx_zipfile(path, name) as zf:
             shared_strings = _load_xlsx_shared_strings(zf)
             sheet_names = [
                 n
@@ -697,7 +961,7 @@ def iter_xlsx_plots(
                 )
     except DataValidationError:
         raise
-    except (ET.ParseError, zipfile.BadZipFile, EOFError, zlib.error, OSError) as exc:
+    except (ET.ParseError, zipfile.BadZipFile, gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
         raise DataValidationError(
             f"Файл XLSX «{name}» повреждён или обрезан "
             f"(ошибка разбора XML на участке №{plots_yielded + 1}): {exc}"
@@ -730,7 +994,7 @@ def _iter_json_objects_from_file(
     name = (display_name or path.name).strip() or path.name
     validate_source_file(path, display_name=name)
 
-    with path.open("rb") as bf:
+    with _open_source_binary(path, name) as bf:
         sample = bf.read(65536)
     if b"\x00" in sample:
         raise DataValidationError(
@@ -738,7 +1002,7 @@ def _iter_json_objects_from_file(
             f"(ожидался текстовый JSON в UTF-8 или Windows-1251)."
         )
 
-    chosen_enc = _detect_file_encoding(path, sample_size=65536)
+    chosen_enc = _detect_file_encoding(path, sample_size=65536, display_name=name)
     decoder = json.JSONDecoder()
     buffer = ""
     first_char: str | None = None
@@ -748,7 +1012,7 @@ def _iter_json_objects_from_file(
     objs_yielded = 0
 
     try:
-        with path.open("r", encoding=chosen_enc) as f:
+        with _open_source_text(path, name, encoding=chosen_enc) as f:
             while True:
                 chunk = f.read(JSON_READ_CHUNK_SIZE)
                 if not chunk:
@@ -807,6 +1071,10 @@ def _iter_json_objects_from_file(
         raise DataValidationError(
             f"Файл «{name}» имеет неподдерживаемую кодировку или содержит бинарные данные "
             f"(ожидался текстовый JSON в UTF-8 или Windows-1251)."
+        ) from exc
+    except (zipfile.BadZipFile, gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
+        raise DataValidationError(
+            f"Архив «{name}» повреждён или обрезан при чтении JSON: {exc}"
         ) from exc
 
     tail = buffer.strip()
@@ -922,17 +1190,17 @@ def iter_csv_plots(
     name = (display_name or path.name).strip() or path.name
     validate_source_file(path, display_name=name)
 
-    chosen_enc = _detect_file_encoding(path, sample_size=65536)
+    chosen_enc = _detect_file_encoding(path, sample_size=65536, display_name=name)
     if chosen_enc != "utf-16":
-        with path.open("rb") as bf:
+        with _open_source_binary(path, name) as bf:
             if b"\x00" in bf.read(65536):
                 raise DataValidationError(
                     f"Файл «{name}» содержит бинарные данные (нулевые байты) "
                     f"и не является текстовым CSV-файлом."
                 )
 
-    with path.open("r", encoding=chosen_enc, errors="ignore") as hf:
-        head_sample = hf.read(4096)
+    with _open_source_binary(path, name) as raw_hf:
+        head_sample = raw_hf.read(8192).decode(chosen_enc, errors="ignore")
     semi_count = head_sample.count(";")
     comma_count = head_sample.count(",")
     tab_count = head_sample.count("\t")
@@ -945,7 +1213,7 @@ def iter_csv_plots(
 
     csv.field_size_limit(10 * 1024 * 1024)
     try:
-        with path.open("r", encoding=chosen_enc, newline="") as f:
+        with _open_source_text(path, name, encoding=chosen_enc, newline="") as f:
             reader = csv.reader(f, delimiter=delimiter)
             headers: list[str] = []
             first_row_cols: list[str] = []
@@ -1005,6 +1273,10 @@ def iter_csv_plots(
             f"Ошибка формата CSV в файле «{name}»: {exc}. "
             f"Возможно, файл повреждён или содержит незакрытые кавычки."
         ) from exc
+    except (zipfile.BadZipFile, gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
+        raise DataValidationError(
+            f"Архив «{name}» повреждён или обрезан при чтении CSV: {exc}"
+        ) from exc
 
 
 def iter_xml_plots(
@@ -1030,50 +1302,55 @@ def iter_xml_plots(
     plots_yielded = 0
     elems_seen = 0
     try:
-        for _, elem in ET.iterparse(str(path), events=("end",)):
-            elems_seen += 1
-            child_tags = {_strip_xml_ns(ch.tag) for ch in elem}
-            if "global_id" not in child_tags or "Cemetery" not in child_tags:
-                if plots_yielded == 0 and elems_seen >= 5000:
-                    raise DataValidationError(
-                        f"XML-файл «{name}» не содержит записей о захоронениях data.mos.ru "
-                        f"(ожидались элементы с полями «global_id» и «Cemetery»)."
-                    )
-                continue
+        with _open_source_binary(path, name) as raw_f:
+            for _, elem in ET.iterparse(raw_f, events=("end",)):
+                elems_seen += 1
+                child_tags = {_strip_xml_ns(ch.tag) for ch in elem}
+                if "global_id" not in child_tags or "Cemetery" not in child_tags:
+                    if plots_yielded == 0 and elems_seen >= 5000:
+                        raise DataValidationError(
+                            f"XML-файл «{name}» не содержит записей о захоронениях data.mos.ru "
+                            f"(ожидались элементы с полями «global_id» и «Cemetery»)."
+                        )
+                    continue
 
-            field_map: dict[str, str] = {}
-            inscriptions: list[str] = []
+                field_map: dict[str, str] = {}
+                inscriptions: list[str] = []
 
-            for ch in elem:
-                ctag = _strip_xml_ns(ch.tag)
-                if ctag == "Inscription":
-                    nested = [
-                        sub.text.strip()
-                        for sub in ch.iter()
-                        if sub is not ch
-                        and _strip_xml_ns(sub.tag) == "Inscription"
-                        and sub.text
-                        and sub.text.strip()
-                    ]
-                    if nested:
-                        for item in nested:
-                            inscriptions.extend(split_inscription_cell(item))
-                    elif ch.text and ch.text.strip():
-                        inscriptions.extend(split_inscription_cell(ch.text))
-                else:
-                    field_map[ctag] = (ch.text or "").strip()
+                for ch in elem:
+                    ctag = _strip_xml_ns(ch.tag)
+                    if ctag == "Inscription":
+                        nested = [
+                            sub.text.strip()
+                            for sub in ch.iter()
+                            if sub is not ch
+                            and _strip_xml_ns(sub.tag) == "Inscription"
+                            and sub.text
+                            and sub.text.strip()
+                        ]
+                        if nested:
+                            for item in nested:
+                                inscriptions.extend(split_inscription_cell(item))
+                        elif ch.text and ch.text.strip():
+                            inscriptions.extend(split_inscription_cell(ch.text))
+                    else:
+                        field_map[ctag] = (ch.text or "").strip()
 
-            elem.clear()
+                elem.clear()
 
-            record = _build_plot_record(field_map, inscriptions=inscriptions)
-            if record is not None:
-                plots_yielded += 1
-                yield record
+                record = _build_plot_record(field_map, inscriptions=inscriptions)
+                if record is not None:
+                    plots_yielded += 1
+                    yield record
     except DataValidationError:
         raise
     except ET.ParseError as exc:
         raise DataValidationError(
             f"Файл XML «{name}» повреждён, обрезан или содержит синтаксическую ошибку XML: {exc}"
+        ) from exc
+    except (zipfile.BadZipFile, gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
+        raise DataValidationError(
+            f"Архив «{name}» повреждён или обрезан при чтении XML: {exc}"
         ) from exc
 
     if plots_yielded == 0:
@@ -1839,6 +2116,32 @@ def list_input_sources(
     }
 
 
+def _compress_file_to_deterministic_zip(
+    src_path: Path,
+    arcname: str,
+    dst_zip: Path,
+) -> tuple[str, int]:
+    """Потоково сжимает файл в детерминированный ZIP-архив (фиксированная метка времени).
+
+    Фиксированный timestamp внутри заголовка ZIP гарантирует одинаковый SHA-256
+    при повторной загрузке того же исходного файла (для дедупликации в input/ и БД).
+
+    Args:
+        src_path: Путь к исходному несжатому файлу.
+        arcname: Имя файла внутри архива.
+        dst_zip: Путь к создаваемому .zip-файлу.
+
+    Returns:
+        Кортеж (sha256_hex, size_bytes) созданного архива.
+    """
+    zinfo = zipfile.ZipInfo(filename=arcname, date_time=(2020, 1, 1, 0, 0, 0))
+    zinfo.compress_type = zipfile.ZIP_DEFLATED
+    with zipfile.ZipFile(dst_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        with src_path.open("rb") as in_f, zf.open(zinfo, "w") as out_f:
+            shutil.copyfileobj(in_f, out_f, length=65536)
+    return compute_file_sha256(dst_zip), dst_zip.stat().st_size
+
+
 def save_uploaded_stream_to_input(
     stream: BinaryIO,
     content_length: int,
@@ -1849,6 +2152,8 @@ def save_uploaded_stream_to_input(
 ) -> tuple[Path, str, bool]:
     """Потоково сохраняет загруженный из браузера файл во временный файл и переносит в input/ без дубликатов.
 
+    Несжатые текстовые выгрузки (.json, .csv, .xml) автоматически сжимаются в .zip
+    для экономии места на диске. Уже сжатые файлы (.zip, .gz, .xlsx) сохраняются как есть.
     Если в папке input/ уже есть файл с таким же размером и SHA-256, временный файл
     удаляется, а функция возвращает путь к уже существующему файлу в input/.
 
@@ -1870,6 +2175,7 @@ def save_uploaded_stream_to_input(
 
     safe_name = Path(raw_filename).name.strip() or "uploaded_dataset.xlsx"
     temp_file = t_path / f".upload_{os.getpid()}_{int(time.time() * 1000)}_{safe_name}"
+    temp_zip: Path | None = None
 
     hasher = hashlib.sha256()
     bytes_read = 0
@@ -1898,10 +2204,12 @@ def save_uploaded_stream_to_input(
                         }
                     )
 
-        new_sha256 = hasher.hexdigest()
-        new_size = temp_file.stat().st_size
+        raw_sha256 = hasher.hexdigest()
+        raw_size = temp_file.stat().st_size
+        new_sha256 = raw_sha256
+        new_size = raw_size
 
-        validate_source_file(temp_file, display_name=safe_name)
+        fmt = validate_source_file(temp_file, display_name=safe_name)
         first_plot = next(
             iter_plots_from_file(temp_file, display_name=safe_name),
             None,
@@ -1912,19 +2220,71 @@ def save_uploaded_stream_to_input(
                 f"(проверьте, что файл является выгрузкой набора данных data.mos.ru/opendata/64023)."
             )
 
+        with temp_file.open("rb") as probe:
+            magic = probe.read(4)
+        is_already_archive = magic.startswith((b"\x1f\x8b", b"PK\x03\x04", b"PK\x05\x06"))
+
+        file_to_store = temp_file
+        dest_name = safe_name
+        was_compressed = False
+        if not is_already_archive and fmt in COMPRESSIBLE_FORMATS:
+            # Сначала проверяем, нет ли в input/ уже сжатого .zip с тем же исходным содержимым
+            for existing in in_path.iterdir():
+                if (
+                    not existing.is_file()
+                    or existing.name.startswith(".")
+                    or existing.suffix.lower() != ".zip"
+                ):
+                    continue
+                try:
+                    with zipfile.ZipFile(existing, "r") as zf:
+                        member = _find_zip_dataset_member(zf)
+                        if member is None:
+                            continue
+                        info = zf.getinfo(member)
+                        if info.file_size != raw_size:
+                            continue
+                        inner_hasher = hashlib.sha256()
+                        with zf.open(member, "r") as inner_f:
+                            while buf := inner_f.read(65536):
+                                inner_hasher.update(buf)
+                        if inner_hasher.hexdigest() == raw_sha256:
+                            existing_sha = _get_cached_sha256(existing)
+                            return existing, existing_sha, True
+                except (zipfile.BadZipFile, OSError, zlib.error):
+                    continue
+
+            if progress_cb is not None:
+                progress_cb(
+                    {
+                        "phase": "compressing",
+                        "file_name": safe_name,
+                        "bytes_received": bytes_read,
+                        "bytes_total": content_length,
+                    }
+                )
+            zip_stem = Path(safe_name).stem or "uploaded_dataset"
+            dest_name = f"{zip_stem}.zip"
+            temp_zip = t_path / f".upload_{os.getpid()}_{int(time.time() * 1000)}_{dest_name}"
+            new_sha256, new_size = _compress_file_to_deterministic_zip(
+                temp_file, safe_name, temp_zip
+            )
+            file_to_store = temp_zip
+            was_compressed = True
+
         # Проверяем файлы такого же размера в input/ по SHA-256, чтобы не плодить дубликаты
-        for existing in in_path.iterdir():
-            if not existing.is_file() or existing.name.startswith("."):
-                continue
-            existing_st = existing.stat()
-            if existing_st.st_size == new_size:
-                existing_sha = _get_cached_sha256(existing, existing_st)
-                if existing_sha == new_sha256:
-                    temp_file.unlink(missing_ok=True)
-                    return existing, new_sha256, True
+        if not was_compressed:
+            for existing in in_path.iterdir():
+                if not existing.is_file() or existing.name.startswith("."):
+                    continue
+                existing_st = existing.stat()
+                if existing_st.st_size == new_size:
+                    existing_sha = _get_cached_sha256(existing, existing_st)
+                    if existing_sha == new_sha256:
+                        return existing, new_sha256, True
 
         # Если файла с таким содержимым в input/ ещё нет — переносим в input/
-        dest = in_path / safe_name
+        dest = in_path / dest_name
         if dest.exists():
             stem = dest.stem
             suffix = dest.suffix
@@ -1933,7 +2293,9 @@ def save_uploaded_stream_to_input(
                 dest = in_path / f"{stem}_{idx}{suffix}"
                 idx += 1
 
-        os.replace(temp_file, dest)
+        os.replace(file_to_store, dest)
         return dest, new_sha256, False
     finally:
         temp_file.unlink(missing_ok=True)
+        if temp_zip is not None:
+            temp_zip.unlink(missing_ok=True)
