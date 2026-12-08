@@ -136,10 +136,13 @@ def parse_place_number(place_number: str | None) -> tuple[str | None, str | None
 
 
 def split_inscription_cell(cell_text: str | None) -> list[str]:
-    """Разбивает мультистрочное значение ячейки Inscription из таблицы в список строк.
+    """Разбивает значение поля Inscription на список отдельных строк надписей.
+
+    Поддерживает блоки 'Inscription:...\\n\\n' из табличных выгрузок, а также
+    склеенные через точку с запятой ';' надписи разных людей в одном элементе.
 
     Args:
-        cell_text: Сырое содержимое ячейки Inscription (с блоками 'Inscription:...\\n\\n').
+        cell_text: Сырое содержимое поля/ячейки Inscription.
 
     Returns:
         Список очищенных непустых строк надписей без префикса 'Inscription:'.
@@ -155,8 +158,10 @@ def split_inscription_cell(cell_text: str | None) -> list[str]:
             continue
         if line.startswith("Inscription:"):
             line = line[len("Inscription:") :].strip()
-        if line:
-            result.append(line)
+        for part in line.split(";"):
+            cleaned = part.strip()
+            if cleaned:
+                result.append(cleaned)
     return result
 
 
@@ -513,59 +518,146 @@ def extract_geo_info(
     return lon, lat, area
 
 
-RUS_TO_EPOISK_SLUG: dict[str, str] = {
-    "а": "a",
-    "б": "b",
-    "в": "v",
-    "г": "g",
-    "д": "d",
-    "е": "e",
-    "ё": "e",
-    "ж": "zh",
-    "з": "z",
-    "и": "i",
-    "й": "y",
-    "к": "k",
-    "л": "l",
-    "м": "m",
-    "н": "n",
-    "о": "o",
-    "п": "p",
-    "р": "r",
-    "с": "s",
-    "т": "t",
-    "у": "u",
-    "ф": "f",
-    "х": "kh",
-    "ц": "ts",
-    "ч": "ch",
-    "ш": "sh",
-    "щ": "shch",
-    "ъ": "",
-    "ы": "y",
-    "ь": "",
-    "э": "e",
-    "ю": "yu",
-    "я": "ya",
+EPOISK_CEMETERY_SLUGS: dict[str, str] = {
+    "алабушевское": "alabushevskoe",
+    "алексеевское": "alekseevskoe",
+    "алтуфьевское": "altufevskoe",
+    "анкудиново": "ankudinovo",
+    "архангельское": "nikolo-arhangelskoe-tsentralnoe-nikolo-arhangelskoe-vostochnoe",
+    "архангельское (восточное)": "nikolo-arhangelskoe-tsentralnoe-nikolo-arhangelskoe-vostochnoe",
+    "архангельское (центральное)": "nikolo-arhangelskoe-tsentralnoe-nikolo-arhangelskoe-vostochnoe",
+    "бабушкинское": "babushkinskoe",
+    "богородское": "bogorodskoe",
+    "богородское (д. богородское)": "bogorodskoe-d-bogorodskoe",
+    "богоявление": "bogoyavlenie",
+    "большое покровское": "bolshoe-pokrovskoe",
+    "большое свинорье": "bolshoe-svinore",
+    "борисовское": "borisovskoe",
+    "бусиновское": "businovskoe",
+    "бутовское": "butovskoe",
+    "былово": "bylovo",
+    "былово-1": "bylovo-1",
+    "ваганьковское": "vagankovskoe",
+    "ваганьковское, армянский участок": "vagankovskoe-armyanskiy-uchastok",
+    "варварино": "varvarino",
+    "васюнино": "vasyunino",
+    "ватутинское": "vatutinskoe",
+    "введенское": "vvedenskoe",
+    "вешняковское": "veshnyakovskoe",
+    "виноградово": "vinogradovo",
+    "владыкинское": "vladykinskoe",
+    "вороново": "voronovo",
+    "ворсино": "vorsino",
+    "востряковское (северное)": "vostryakovskoe-severnoe",
+    "востряковское (центральное)": "vostryakovskoe-tsentralnoe",
+    "востряковское (южное) иудейское": "vostryakovskoe-yuzhnoe-iudeyskoe",
+    "гольяновское": "golyanovskoe",
+    "губцево": "gubtsevo",
+    "даниловское (мусульманское)": "danilovskoe-musulmanskoe",
+    "даниловское (центральное)": "danilovskoe-tsentralnoe",
+    "девятское": "devyatskoe",
+    "долгопрудненское (центральное)": "dolgoprudnenskoe-tsentralnoe",
+    "долгопрудненское (южное)": "dolgoprudnenskoe-yuzhnoe",
+    "домодедовское": "domodedovskoe",
+    "донское": "donskoe",
+    "жохово": "zhohovo",
+    "захарьинское": "zaharinskoe",
+    "зеленоградское (северное)": "zelenogradskoe-severnoe",
+    "ивановское": "ivanovskoe",
+    "ивановское (п.сосенское)": "ivanovskoe-psosenskoe",
+    "изваринское": "izvarinskoe",
+    "исаково": "isakovo",
+    "калитниковское": "kalitnikovskoe",
+    "капотненское": "kapotnenskoe",
+    "качаловское": "kachalovskoe",
+    "кленово": "klenovo",
+    "клоково": "klokovo",
+    "котляковское": "kotlyakovskoe",
+    "кувекинское": "kuvekinskoe",
+    "кузнецово": "kuznetsovo",
+    "кузьминское": "kuzminskoe",
+    "кузьминское (мусульманское)": "kuzminskoe-musulmanskoe",
+    "кунцевское": "kuntsevskoe",
+    "летовское": "letovskoe",
+    "лианозовское": "lianozovskoe",
+    "лукошкино": "lukoshkino",
+    "люблинское": "lyublinskoe",
+    "маврино": "mavrino",
+    "медведковское": "medvedkovskoe",
+    "митинское": "mitinskoe",
+    "миусское": "miusskoe",
+    "николо-архангельское": "nikolo-arhangelskoe-tsentralnoe-nikolo-arhangelskoe-vostochnoe",
+    "николо-архангельское (восточное)": "nikolo-arhangelskoe-tsentralnoe-nikolo-arhangelskoe-vostochnoe",
+    "николо-архангельское (центральное)": "nikolo-arhangelskoe-tsentralnoe-nikolo-arhangelskoe-vostochnoe",
+    "николо-архангельское (центральное), николо-архангельское (восточное)": (
+        "nikolo-arhangelskoe-tsentralnoe-nikolo-arhangelskoe-vostochnoe"
+    ),
+    "николо-хованское": "nikolo-hovanskoe",
+    "никольское": "nikolskoe",
+    "никольское (п.вороновское)": "nikolskoe-pvoronovskoe",
+    "новогромово": "novogromovo",
+    "новодевичье": "novodeviche",
+    "ознобишино": "oznobishino",
+    "ореховское": "orehovskoe",
+    "орловское": "orlovskoe",
+    "останкинское": "ostankinskoe",
+    "остафьево": "ostafevo",
+    "передельцевское": "peredeltsevskoe",
+    "перловское": "perlovskoe",
+    "перовское": "perovskoe",
+    "песье": "pese",
+    "покровское": "pokrovskoe",
+    "преображенское": "preobrazhenskoe",
+    "пучково": "puchkovo",
+    "пыхтинское": "pyhtinskoe",
+    "пятницкое": "pyatnitskoe",
+    "раево": "raevo",
+    "раевское": "raevskoe",
+    "ракитки": "rakitki",
+    "рогожское": "rogozhskoe",
+    "рождественно": "rozhdestvenno",
+    "романцево": "romantsevo",
+    "саларьевское": "salarevskoe",
+    "сальково": "salkovo",
+    "сатино-русское": "satino-russkoe",
+    "свитино": "svitino",
+    "сосенское": "sosenskoe",
+    "спас-купля": "spas-kuplya",
+    "старо-марковское": "staro-markovskoe",
+    "старо-покровское": "staro-pokrovskoe",
+    "товарищево-1": "tovarischevo-1",
+    "троекуровское": "troekurovskoe",
+    "троице-лыковское": "troitse-lykovskoe",
+    "троицкое городское": "troitskoe-gorodskoe",
+    "хатминки": "hatminki",
+    "химкинское": "himkinskoe",
+    "хованское (западное)": "hovanskoe-zapadnoe",
+    "хованское (северное)": "hovanskoe-severnoe",
+    "хованское (центральное)": "hovanskoe-tsentralnoe",
+    "черкизовское": "cherkizovskoe",
+    "черневское": "chernevskoe",
+    "чириково": "chirikovo",
+    "щапово": "schapovo",
+    "щербинское": "scherbinskoe",
+    "юдановка": "yudanovka",
+    "ясеневское": "yasenevskoe",
+    "ястребковское": "yastrebkovskoe",
 }
-
-_SLUG_SEP_RE = re.compile(r"[^a-z0-9]+")
 
 
 def cemetery_name_to_epoisk_slug(cemetery_name: str | None) -> str | None:
-    """Транслитерирует русское название кладбища в URL-слаг схемы epoisk.ru/burmsk/maps/.
+    """Возвращает URL-слаг схемы epoisk.ru/burmsk/maps/ по названию кладбища.
 
     Args:
         cemetery_name: Название кладбища (например, 'Перловское' или 'Востряковское (Центральное)').
 
     Returns:
-        Латинский слаг (например, 'perlovskoe' или 'vostryakovskoe-tsentralnoe') либо None.
+        Латинский слаг из явного справочника epoisk.ru либо None, если схемы нет.
     """
     if not cemetery_name:
         return None
-    translit = "".join(RUS_TO_EPOISK_SLUG.get(ch, ch) for ch in cemetery_name.lower())
-    slug = _SLUG_SEP_RE.sub("-", translit).strip("-")
-    return slug or None
+    normalized = " ".join(cemetery_name.strip().lower().split())
+    return EPOISK_CEMETERY_SLUGS.get(normalized)
 
 
 def build_epoisk_map_url(global_id: int, cemetery_name: str | None) -> str | None:
@@ -600,7 +692,9 @@ def build_extra_map_urls(
         return None, None, None
     google_url = f"https://www.google.com/maps?q={lat},{lon}&ll={lat},{lon}&z=18"
     osm_url = f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=19/{lat}/{lon}"
-    nakarte_url = f"https://nakarte.me/#m=18/{lat}/{lon}&l=I"
+    nakarte_url = (
+        f"https://nakarte.me/#m=18/{lat}/{lon}&l=I&r={lat}/{lon}/{lat}°%20{lon}°"
+    )
     return google_url, osm_url, nakarte_url
 
 
