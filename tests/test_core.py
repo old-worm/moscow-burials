@@ -41,6 +41,7 @@ from src.parser import (
     deduplicate_inscriptions,
     extract_geo_info,
     format_display_inscription,
+    normalize_name_case,
     parse_inscription_line,
     parse_place_number,
     split_display_inscription,
@@ -165,6 +166,52 @@ class ParserEdgeCasesTest(unittest.TestCase):
                 "Щукина Людмила Александровна,16.03.1954,18.12.2015",
                 "Чемагин Юрий Константинович,23.08.1940,14.05.2016",
             ],
+        )
+
+
+    def test_normalize_name_case(self) -> None:
+        """Регистр ФИО: КАПСОМ и явные опечатки исправляются, служебные записи не трогаются."""
+        cases = {
+            # строки целиком КАПСОМ
+            "ИВАНОВА ЕВГЕНИЯ ПЕТРОВНА,29.11.1927": "Иванова Евгения Петровна,29.11.1927",
+            "ТЕР-АКОПОВ АРАМ,год 1920,год 1990": "Тер-Акопов Арам,год 1920,год 1990",
+            "КОВАЛЕВСКАЯ (БЕРЕЗИНА) ЛЮБОВЬ": "Ковалевская (Березина) Любовь",
+            "АХМЕДОВ МАМЕД АБДУЛЛА ОГЛЫ": "Ахмедов Мамед Абдулла оглы",
+            "ЯНБУХТИН АЛИМ ХАФИЗ-ОГЛЫ": "Янбухтин Алим Хафиз-оглы",
+            "АВИД-ОГЛЫ БОГОС": "Авид-оглы Богос",
+            "ЛЕСНИЧЕВСКИЙ С. А.,08.03.1909": "Лесничевский С. А.,08.03.1909",
+            "ГОРДЕЕВ ПМ": "Гордеев ПМ",
+            "МАЧ**КОВА ЕЛЕНА": "Мач**кова Елена",
+            "МИРОНОВА *А И": "Миронова *А И",
+            "CAROLINE LOUISE SCHLICHT": "Caroline Louise Schlicht",
+            "РОМАНОВ НИКОЛАЙ II": "Романов Николай II",
+            # частичные случаи в обычных строках
+            "Лавров Сергей михайлович,год 1907,год 1990": "Лавров Сергей Михайлович,год 1907,год 1990",
+            "Филюшкин николай Иванович": "Филюшкин Николай Иванович",
+            "Ефремов ОЛЕГ,год 1927,год 2000": "Ефремов Олег,год 1927,год 2000",
+            "Копачинский Сергей ЕВгеньевич": "Копачинский Сергей Евгеньевич",
+            # не меняются
+            "Данные не читаются": "Данные не читаются",
+            "Участок семейного (родового) захоронения": "Участок семейного (родового) захоронения",
+            "Участок по разрешению ДТиУ": "Участок по разрешению ДТиУ",
+            "Договор № А-СП/073/45C 1 2/0013-948": "Договор № А-СП/073/45C 1 2/0013-948",
+            "Яхина Рахимя Искак кызы,год 1920,год 1993": "Яхина Рахимя Искак кызы,год 1920,год 1993",
+            "Гордеев ПМ,год 1923,год 1945": "Гордеев ПМ,год 1923,год 1945",
+            "Бонч-Бруевич Мария": "Бонч-Бруевич Мария",
+            "Есенин Сергей Александрович,год 1895,год 1925": "Есенин Сергей Александрович,год 1895,год 1925",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(normalize_name_case(raw), expected)
+
+        # Разбор ячейки нормализует регистр, поисковые поля не меняются
+        self.assertEqual(
+            split_inscription_cell("Inscription:ЩУКИНА ЛЮДМИЛА,16.03.1954\n\n"),
+            ["Щукина Людмила,16.03.1954"],
+        )
+        self.assertEqual(
+            parse_inscription_line("ЩУКИНА ЛЮДМИЛА,16.03.1954").fio_norm,
+            parse_inscription_line("Щукина Людмила,16.03.1954").fio_norm,
         )
 
 
@@ -307,6 +354,37 @@ class ImportMergeAndSearchTest(unittest.TestCase):
 
         stats = import_file(self.csv_path, self.db_path)
         self.assertEqual(stats.total_plots_in_db, 10)
+
+    def test_reimport_normalizes_name_case_of_stored_lines(self) -> None:
+        """Повторный импорт исправляет регистр надписей, сохранённых до нормализации."""
+        import_file(self.csv_path, self.db_path)
+
+        def stored(gid: int) -> list[str]:
+            with sqlite3.connect(self.db_path) as conn:
+                rows = conn.execute(
+                    "SELECT raw_line FROM persons WHERE global_id = ? ORDER BY id", (gid,)
+                ).fetchall()
+            return [r[0] for r in rows]
+
+        # Строчное отчество во входном файле исправлено уже при первом импорте
+        self.assertIn(
+            "Введенский Евгений Михайлович,26.09.1950,16.08.2016", stored(2606331495)
+        )
+
+        # Имитация базы старой версии: надпись хранится КАПСОМ
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "UPDATE persons SET raw_line = ? WHERE global_id = ?",
+                ("ЩУКИНА ЛЮДМИЛА АЛЕКСАНДРОВНА,16.03.1954,18.12.2015", 2606331479),
+            )
+        import_file(self.csv_path, self.db_path)
+        self.assertEqual(
+            stored(2606331479), ["Щукина Людмила Александровна,16.03.1954,18.12.2015"]
+        )
+        r = search_plots(
+            self.db_path, SearchQuery(person1=PersonFilter(fio="Щукина Людмила"))
+        )
+        self.assertEqual(r.total_plots, 1)
 
     def test_fio_syntax_endings_quotes_initials_and_operators(self) -> None:
         """Полная проверка синтаксиса запроса ФИО."""

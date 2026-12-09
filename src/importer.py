@@ -36,6 +36,7 @@ from src.models import ImportStats, PlotRecord
 from src.parser import (
     deduplicate_inscriptions,
     extract_geo_info,
+    normalize_name_case,
     parse_grave_type,
     parse_has_tombstone,
     parse_inscription_line,
@@ -1602,7 +1603,11 @@ def _flush_batch(
                 rings_to_upsert.append((gid, plot.ring))
         else:
             old_date: str | None = old_plot["source_date"]
-            old_lines = existing_lines_by_gid.get(gid, [])
+            stored_lines = existing_lines_by_gid.get(gid, [])
+            # Строки, импортированные до нормализации регистра ФИО, приводятся к ней же;
+            # если регистр поменялся, надписи участка перезаписываются
+            old_lines = [normalize_name_case(line) for line in stored_lines]
+            case_fixed = old_lines != stored_lines
 
             new_is_newer = source_date is not None and (
                 old_date is None or source_date > old_date
@@ -1701,6 +1706,9 @@ def _flush_batch(
                         need_replace_persons = (
                             _norm_inscription_list(final_lines) != old_norms
                         )
+
+            if case_fixed and final_lines:
+                need_replace_persons = True
 
             has_tomb = (
                 1

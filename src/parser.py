@@ -145,7 +145,8 @@ def split_inscription_cell(cell_text: str | None) -> list[str]:
         cell_text: Сырое содержимое поля/ячейки Inscription.
 
     Returns:
-        Список очищенных непустых строк надписей без префикса 'Inscription:'.
+        Список очищенных непустых строк надписей без префикса 'Inscription:'
+        с нормализованным регистром ФИО (normalize_name_case).
     """
     if not cell_text:
         return []
@@ -161,8 +162,148 @@ def split_inscription_cell(cell_text: str | None) -> list[str]:
         for part in line.split(";"):
             cleaned = part.strip()
             if cleaned:
-                result.append(cleaned)
+                result.append(normalize_name_case(cleaned))
     return result
+
+
+# Служебные слова и частицы в ФИО, которые пишутся строчными (кроме первого слова надписи)
+NAME_CASE_LOWER_WORDS = frozenset({
+    "оглы", "оглу", "кызы", "кизи", "улы", "уулу", "углы", "угли", "улэ", "кэзэ",
+    "ибн", "бин", "бен", "фон", "дер", "де", "ван", "ди", "да", "ла", "ле", "дю",
+    "ур", "урожд", "урожденная", "урождённая", "урожденный", "урождённый",
+})
+# Признак служебной записи (номер договора, шифр участка) — регистр в ней не трогается
+_NAME_CASE_SERVICE_RE = re.compile(r"[\d№/]")
+_NAME_CASE_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
+_NAME_CASE_ROMAN_RE = re.compile(r"^[IVXLC]{1,4}$")
+_NAME_CASE_PATRONYMIC_RE = re.compile(r"(?:вич|вна|ична|чна|ич)$")
+_NAME_CASE_SEGMENT_STARTS = frozenset(" -(\"'«‘’`.")
+_VOWELS = frozenset("аеёиоуыэюяaeiouy")
+# Строка может требовать нормализации: две заглавные подряд или слово со строчной после пробела
+_NAME_CASE_CANDIDATE_RE = re.compile(r"[A-ZА-ЯЁ]{2}|\s[a-zа-яё]")
+
+
+def _title_name_token(token: str, lower_particles: bool) -> str:
+    """Переводит слово в вид «Заглавная + строчные», учитывая дефисы, скобки и инициалы.
+
+    Заглавной становится первая буква слова и каждая буква после дефиса, скобки, кавычки,
+    апострофа или точки (`ТЕР-АКОПОВ` -> `Тер-Акопов`, `А.И.` -> `А.И.`). После `*`
+    (неразборчивый символ) буква остаётся строчной: `МАЧ**КОВА` -> `Мач**кова`.
+
+    Args:
+        token: Слово без пробелов.
+        lower_particles: Писать ли строчной частицу (`оглы`, `кызы`, `фон`...), если она
+            составляет всё слово. Частица после дефиса (`ХАФИЗ-ОГЛЫ` -> `Хафиз-оглы`)
+            пишется строчной всегда.
+
+    Returns:
+        Слово в нормализованном регистре.
+    """
+    if lower_particles and token.lower() in NAME_CASE_LOWER_WORDS:
+        return token.lower()
+    out: list[str] = []
+    prev = " "
+    for ch in token:
+        if ch.isalpha():
+            out.append(ch.upper() if prev in _NAME_CASE_SEGMENT_STARTS else ch.lower())
+        else:
+            out.append(ch)
+        prev = ch
+    result = "".join(out)
+    if "-" in result:
+        head, *tail = result.split("-")
+        result = "-".join([head] + [t.lower() if t.lower() in NAME_CASE_LOWER_WORDS else t for t in tail])
+    return result
+
+
+def normalize_name_case(line: str) -> str:
+    """Приводит регистр ФИО в строке надписи к виду «Фамилия Имя Отчество».
+
+    Даты в конце строки не меняются. Правила:
+      - ФИО целиком КАПСОМ -> каждое слово с заглавной (`ИВАНОВА АННА` -> `Иванова Анна`);
+        частицы (`оглы`, `кызы`, `фон`...) — строчными, слитные инициалы без гласных
+        (`ПМ`) и римские цифры (`II`) остаются заглавными;
+      - в остальных строках исправляются только явные случаи: слово КАПСОМ из 4+ букв
+        с гласной (`Ефремов ОЛЕГ`), две заглавные в начале слова (`ВАсильевна`), строчные
+        имя или отчество (`Сергей михайлович`, `Филюшкин николай Иванович`);
+      - записи с цифрами, `№` или `/` (договоры, шифры) и аббревиатуры (`СП`, `ДТиУ`)
+        не меняются.
+
+    Args:
+        line: Строка надписи без префикса 'Inscription:'.
+
+    Returns:
+        Строка с нормализованным регистром ФИО.
+    """
+    if not _NAME_CASE_CANDIDATE_RE.search(line):
+        # Быстрый путь для подавляющего большинства строк: нет двух заглавных подряд
+        # и нет слова, начинающегося со строчной буквы после пробела
+        return line
+    parts = line.split(",")
+    n_dates = 0
+    while n_dates < len(parts) and DATE_TOKEN_RE.match(parts[len(parts) - 1 - n_dates].strip()):
+        n_dates += 1
+    fio = ",".join(parts[: len(parts) - n_dates])
+    suffix = line[len(fio):]
+    if not fio or _NAME_CASE_SERVICE_RE.search(fio) or not any(c.isalpha() for c in fio):
+        return line
+
+    tokens = re.split(r"(\s+)", fio)
+    words = [t for t in tokens if t and not t.isspace()]
+
+    if fio.isupper():
+        fixed: list[str] = []
+        word_idx = 0
+        for tok in tokens:
+            if not tok or tok.isspace():
+                fixed.append(tok)
+                continue
+            letters = [c for c in tok if c.isalpha()]
+            if len(letters) <= 1:
+                # Инициал (в том числе после `*`: `*А И`) остаётся как есть
+                fixed.append(tok)
+            elif _NAME_CASE_ROMAN_RE.match(tok) and word_idx > 0:
+                fixed.append(tok)
+            elif len(letters) <= 3 and not any(c.lower() in _VOWELS for c in letters):
+                fixed.append(tok)
+            else:
+                fixed.append(_title_name_token(tok, lower_particles=word_idx > 0))
+            word_idx += 1
+        return "".join(fixed) + suffix
+
+    first_capitalized = bool(words) and words[0][:1].isupper()
+    fixed = []
+    word_idx = 0
+    for tok in tokens:
+        if not tok or tok.isspace():
+            fixed.append(tok)
+            continue
+        new_tok = tok
+        if _NAME_CASE_WORD_RE.fullmatch(tok):
+            low = tok.lower()
+            if tok.isupper():
+                if len(tok) >= 4 and any(c in _VOWELS for c in low):
+                    new_tok = _title_name_token(tok, lower_particles=word_idx > 0)
+            elif len(tok) >= 4 and tok[:2].isupper() and tok[2:].islower():
+                new_tok = tok[0] + tok[1:].lower()
+            elif (
+                tok.islower()
+                and first_capitalized
+                and word_idx in (1, 2)
+                and low not in NAME_CASE_LOWER_WORDS
+                and (
+                    _NAME_CASE_PATRONYMIC_RE.search(low)
+                    or (
+                        word_idx == 1
+                        and len(words) > 2
+                        and _NAME_CASE_PATRONYMIC_RE.search(words[2].lower())
+                    )
+                )
+            ):
+                new_tok = _title_name_token(tok, lower_particles=False)
+        fixed.append(new_tok)
+        word_idx += 1
+    return "".join(fixed) + suffix
 
 
 def deduplicate_inscriptions(lines: list[str]) -> list[str]:
