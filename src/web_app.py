@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import asdict
+import gzip
 from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -12,6 +13,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import socketserver
 import sqlite3
 import subprocess
@@ -36,6 +38,7 @@ from src.importer import (
     list_input_sources,
     save_uploaded_stream_to_input,
 )
+from src.map_data import load_cemetery_geometry
 from src.models import PersonFilter, SearchQuery
 from src.parser import format_display_inscription
 from src.search import get_db_meta, search_plots
@@ -49,7 +52,36 @@ STATIC_ROUTES: dict[str, tuple[str, str]] = {
     "/static/app.js": ("static/app.js", "application/javascript; charset=utf-8"),
     "/coat_of_arms.svg": ("static/coat_of_arms.svg", "image/svg+xml; charset=utf-8"),
     "/favicon.ico": ("static/coat_of_arms.svg", "image/svg+xml; charset=utf-8"),
+    "/map": ("static/map.html", "text/html; charset=utf-8"),
+    "/static/map.js": ("static/map.js", "application/javascript; charset=utf-8"),
+    "/static/map.css": ("static/map.css", "text/css; charset=utf-8"),
+    "/static/vendor/leaflet/leaflet.js": (
+        "static/vendor/leaflet/leaflet.js",
+        "application/javascript; charset=utf-8",
+    ),
+    "/static/vendor/leaflet/leaflet.css": (
+        "static/vendor/leaflet/leaflet.css",
+        "text/css; charset=utf-8",
+    ),
+    **{
+        f"/static/vendor/leaflet/images/{name}": (
+            f"static/vendor/leaflet/images/{name}",
+            "image/png",
+        )
+        for name in (
+            "layers.png",
+            "layers-2x.png",
+            "marker-icon.png",
+            "marker-icon-2x.png",
+            "marker-shadow.png",
+        )
+    },
 }
+
+# Неизменяемые файлы сторонних библиотек можно кэшировать в браузере надолго.
+LONG_CACHE_PREFIXES = ("static/vendor/", "static/coat_of_arms.svg")
+
+GEOMETRY_ROUTE_RE = re.compile(r"^/api/cemetery/(\d+)/geometry$")
 
 
 def _resolve_static_path(relative_path: str) -> Path:
@@ -82,7 +114,7 @@ def _load_static_bytes(relative_path: str) -> bytes | None:
     if not path.is_file():
         return None
     data = path.read_bytes()
-    if relative_path == "static/index.html":
+    if relative_path in ("static/index.html", "static/map.html"):
         data = data.replace(b"{{APP_VERSION}}", __version__.encode("ascii"))
     return data
 
@@ -197,7 +229,6 @@ def build_csv_export(db_path: str | Path, query: SearchQuery) -> bytes:
             "Долгота",
             "Надписи на памятнике",
             "Яндекс.Карты",
-            "Схема epoisk",
         ]
     )
     for plot in resp.results:
@@ -223,7 +254,6 @@ def build_csv_export(db_path: str | Path, query: SearchQuery) -> bytes:
                 plot.lon if plot.lon is not None else "",
                 inscriptions_str,
                 plot.ya_url or "",
-                plot.epoisk_map_url or "",
             ]
         )
     return buf.getvalue().encode("utf-8-sig")
@@ -291,6 +321,43 @@ def create_http_server(
     resolved_tmp.mkdir(parents=True, exist_ok=True)
 
     cached_meta: dict[str, Any] | None = None
+    # Сжатые ответы /api/cemetery/<id>/geometry; сбрасываются вместе с cached_meta.
+    geometry_cache: dict[int, bytes] = {}
+    geometry_lock = threading.Lock()
+    geometry_generation = 0
+
+    def _invalidate_geometry_cache() -> None:
+        """Сбрасывает кэш контуров после изменения базы (импорт, очистка)."""
+        nonlocal geometry_generation
+        with geometry_lock:
+            geometry_cache.clear()
+            geometry_generation += 1
+
+    def _get_geometry_gzip(cemetery_id: int) -> bytes | None:
+        """Возвращает gzip-JSON контуров кладбища из кэша или собирает его из базы.
+
+        Args:
+            cemetery_id: Идентификатор кладбища.
+
+        Returns:
+            Сжатое тело ответа или None, если кладбища нет.
+        """
+        with geometry_lock:
+            cached = geometry_cache.get(cemetery_id)
+            generation = geometry_generation
+        if cached is not None:
+            return cached
+        data = load_cemetery_geometry(resolved_db, cemetery_id)
+        if data is None:
+            return None
+        body = gzip.compress(
+            json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
+            compresslevel=6,
+        )
+        with geometry_lock:
+            if generation == geometry_generation:
+                geometry_cache[cemetery_id] = body
+        return body
     job_lock = threading.Lock()
     client_lock = threading.Lock()
     active_clients: dict[str, float] = {}
@@ -419,6 +486,7 @@ def create_http_server(
                     cancel_token=cancel_token,
                 )
                 cached_meta = None
+                _invalidate_geometry_cache()
                 with job_lock:
                     import_job["running"] = False
                 logger.info(
@@ -531,6 +599,39 @@ def create_http_server(
                 },
             )
 
+        def _send_geometry(self, cemetery_id: int) -> None:
+            """Отправляет контуры участков кладбища (gzip, если браузер его принимает).
+
+            Args:
+                cemetery_id: Идентификатор кладбища.
+            """
+            try:
+                body = _get_geometry_gzip(cemetery_id)
+            except (sqlite3.Error, OSError) as exc:
+                logger.exception(
+                    "Ошибка при получении контуров кладбища %d", cemetery_id
+                )
+                self._send_json(
+                    {"error": str(exc)}, status=HTTPStatus.INTERNAL_SERVER_ERROR
+                )
+                return
+            if body is None:
+                self._send_json(
+                    {"error": "Кладбище не найдено"}, status=HTTPStatus.NOT_FOUND
+                )
+                return
+            headers = {"Cache-Control": "no-store"}
+            if "gzip" in self.headers.get("Accept-Encoding", ""):
+                headers["Content-Encoding"] = "gzip"
+            else:
+                body = gzip.decompress(body)
+            self._send_bytes(
+                body,
+                "application/json; charset=utf-8",
+                status=HTTPStatus.OK,
+                extra_headers=headers,
+            )
+
         def do_GET(self) -> None:
             """Обрабатывает входящие HTTP GET-запросы."""
             nonlocal cached_meta
@@ -543,7 +644,7 @@ def create_http_server(
                 if static_bytes is not None:
                     extra = (
                         {"Cache-Control": "public, max-age=86400"}
-                        if rel_path.endswith("coat_of_arms.svg")
+                        if rel_path.startswith(LONG_CACHE_PREFIXES)
                         else {"Cache-Control": "no-cache"}
                     )
                     self._send_bytes(
@@ -553,6 +654,11 @@ def create_http_server(
                         extra_headers=extra,
                     )
                     return
+
+            geometry_match = GEOMETRY_ROUTE_RE.match(route)
+            if geometry_match:
+                self._send_geometry(int(geometry_match.group(1)))
+                return
 
             if route == "/api/meta":
                 try:
@@ -845,6 +951,7 @@ def create_http_server(
                             return
                         clear_db(resolved_db)
                         cached_meta = None
+                        _invalidate_geometry_cache()
                         import_job.clear()
                         import_job.update(_make_import_job_state())
                     self._send_json({"status": "ok"})

@@ -366,8 +366,6 @@ def _run_search(args: argparse.Namespace) -> int:
                 print(f"  \033[1;33m{line_disp}\033[0m")
             else:
                 print(f"  {line_disp}")
-        if plot.epoisk_map_url:
-            print(f"    Схема epoisk : {plot.epoisk_map_url}")
         if plot.ya_url:
             print(f"    Яндекс.Карты : {plot.ya_url}")
         print()

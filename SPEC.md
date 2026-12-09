@@ -139,12 +139,14 @@
    - `src/` — чистая бизнес-логика:
      - `models.py` — структуры данных (`dataclass`);
      - `parser.py` — разбор шифров `PlaceNumber`, надписей `Inscription`, геометрии `geoData` и генерация ссылок на карты;
+     - `geometry.py` — извлечение внешнего контура участка из `geoData` и его компактное двоичное кодирование (`encode_ring` / `decode_ring`);
+     - `map_data.py` — сборка контуров и признаков всех участков кладбища для карты (`load_cemetery_geometry`);
      - `db.py` — схема SQLite, миграции, индексы FTS5 и управление соединениями (`WAL` / read-only URI);
      - `importer.py` — двухфазная валидация входных файлов, потоковое чтение (`XLSX`, `CSV`, `JSON`, `XML`) и идемпотентное слияние `UPSERT`;
      - `search.py` — поисковый движок `FTS5` (`unicode61`, `fts5vocab`, `trigram`) и фильтрация дат;
      - `web_app.py` — многопоточный HTTP-сервер, JSON API и раздача статики;
      - `diag.py` — ротируемое файловое логирование (`logs/app.log`), сборка диагностического архива `moscow-burials-diagnostic.zip` и аварийные диалоги ОС;
-     - `src/static/` — фронтенд веб-интерфейса (`index.html`, `styles.css`, `app.js`, `coat_of_arms.svg`).
+     - `src/static/` — фронтенд веб-интерфейса (`index.html`, `styles.css`, `app.js`, `coat_of_arms.svg`) и карты кладбища (`map.html`, `map.css`, `map.js`); `src/static/vendor/leaflet/` — вложенная библиотека Leaflet 1.9.4 (BSD-2, без CDN; из префикса атрибуции вырезан SVG-флаг — при обновлении Leaflet повторить).
    - `scripts/` — CLI-обёртки (`cli.py`, `web.py`, `build.py`, `make_universal_python.py` — склейка интерпретатора `universal2` из сборок `x86_64` и `arm64`; вызовы `print` разрешены только здесь).
    - `assets/` — ресурсы сборки: `AppIcon.ico` (иконка Windows) и `dmg-background.svg` (фон окна DMG).
    - `tests/` — модульные и интеграционные тесты (`test_core.py`).
@@ -175,7 +177,6 @@
    - `lon REAL`, `lat REAL`, `area REAL` *(координаты центроида WGS84 и площадь полигона в $\text{м}^2$ из `geoData` / `geodata_center`)*
    - `source_date TEXT` *(дата актуальности среза `YYYY-MM-DD`, из которого получены текущие надписи участка)*
    > **Примечание**: внешние ссылки на карты в БД не хранятся — они детерминированно вычисляются при выдаче:
-   > - Схема кладбища (`epoisk_map_url`): `https://epoisk.ru/burmsk/cemetery/{slug}/map/?gid={global_id}` (`{slug}` берётся из явного справочника `EPOISK_CEMETERY_SLUGS` по всем 115 кладбищам с `epoisk.ru/burmsk/maps/`, включая алиасы Архангельского / Николо-Архангельского; для кладбищ без схемы возвращается `None`)
    > - Яндекс.Карты (`ya_url`): `https://yandex.ru/maps/?ll={lon}%2C{lat}&lang=ru&mode=search&text={lat}%2C{lon}&z=17`
    > - Google Maps (`google_url`): `https://www.google.com/maps?q={lat},{lon}&ll={lat},{lon}&z=18`
    > - OpenStreetMap (`osm_url`): `https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=19/{lat}/{lon}`
@@ -189,7 +190,11 @@
    - `birth_year INTEGER`, `birth_date_raw TEXT`
    - `death_year INTEGER`, `death_date_raw TEXT`
    - `single_date_year INTEGER`, `single_date_raw TEXT`
-4. **`import_history`** (журнал импортированных файлов-источников):
+4. **`plot_geometry`** (контуры участков для карты кладбища; участки без контура сюда не попадают):
+   - `global_id INTEGER PRIMARY KEY REFERENCES plots(global_id)`
+   - `ring BLOB NOT NULL` *(внешний контур из `geoData`: для `Polygon` — его внешнее кольцо, для `MultiPolygon` — внешнее кольцо полигона с наибольшей площадью. Вершины без замыкающей точки, координаты в целых единицах `1e-7°`; первая вершина — абсолютные `(lon, lat)`, каждая следующая — разность с предыдущей; все числа — zigzag-varint. Типичный участок — около 20 байт, вся выгрузка 2025 года (1,46 млн участков) — около 30 МБ.)*
+   - Базы, созданные версиями 0.1.x, получают пустую таблицу при первом запуске; контуры появляются после повторного импорта выгрузки (автоматической миграции нет).
+5. **`import_history`** (журнал импортированных файлов-источников):
    - `id INTEGER PRIMARY KEY AUTOINCREMENT`
    - `sha256 TEXT NOT NULL UNIQUE`, `file_name TEXT NOT NULL`, `file_size INTEGER NOT NULL`
    - `source_date TEXT`, `imported_at TEXT NOT NULL`
@@ -239,7 +244,7 @@ CREATE VIRTUAL TABLE persons_trigram USING fts5(
 ### 5.2. Идемпотентное слияние («Свежесть + Полнота»)
 - Дата актуальности файла (`source_date`) определяется автоматически из `docProps/core.xml` внутри `.xlsx`, даты упаковки листа или имени файла (`ДД.ММ.ГГГГ` / `ГГГГ-ММ-ДД`, игнорируя заглушку `2999-01-01`), либо задаётся пользователем.
 - При повторном или последовательном импорте разных срезов по одному и тому же `global_id`:
-  - **Новый источник свежее (`new_date > old_date`)**: непустые атрибуты и список надписей из нового файла обновляют запись, а отсутствующие в новом срезе поля (например, `place_number`, если в новом файле он пуст, или `lon`/`lat`/`area`, если в новом файле нет `geoData`) сохраняются из старой записи.
+  - **Новый источник свежее (`new_date > old_date`)**: непустые атрибуты и список надписей из нового файла обновляют запись, а отсутствующие в новом срезе поля (например, `place_number`, если в новом файле он пуст, или `lon`/`lat`/`area` и контур `plot_geometry.ring`, если в новом файле нет `geoData`) сохраняются из старой записи.
   - **Новый источник старше (`new_date < old_date`)**: старый архивный срез **не перезаписывает** более свежие надписи, а только дозаполняет пустые (`NULL`) поля участка.
   - **Даты равны или не указаны**: списки надписей объединяются через регистронезависимую префиксную дедупликацию `deduplicate_inscriptions()`.
 
@@ -282,7 +287,9 @@ CREATE VIRTUAL TABLE persons_trigram USING fts5(
    - Повторный запуск приложения при уже работающем сервере на порту `64023` открывает новую вкладку браузера и завершается с кодом `0`.
    - Многовкладочный heartbeat (`POST /api/heartbeat` раз в 60 с и `navigator.sendBeacon("/api/client/close")` при закрытии вкладки): сервер автоматически выключается через **10 минут (`600` с)** после закрытия последней вкладки (если не идёт импорт) либо мгновенно по кнопке **«Выход»** (`POST /api/shutdown`).
    - Флаги запуска: `--db`, `--host`, `--port`, `--no-browser`, `--diag`.
-   - Основные маршруты JSON API: `GET /api/meta`, `/api/sources`, `/api/search`, `/api/import/status`; `POST /api/import/start`, `/api/import/upload`, `/api/import/cancel`, `/api/import/dismiss`, `/api/db/clear`, `/api/open-input-dir`.
+   - Основные маршруты JSON API: `GET /api/meta`, `/api/sources`, `/api/search`, `/api/import/status`, `/api/cemetery/<id>/geometry`; `POST /api/import/start`, `/api/import/upload`, `/api/import/cancel`, `/api/import/dismiss`, `/api/db/clear`, `/api/open-input-dir`.
+   - Карта кладбища (`GET /map?cemetery=<id>[&gid=<global_id>][&q=<параметры поиска>]#map=<z>/<lat>/<lon>[&layer=sat]`): Leaflet с подложками OpenStreetMap и Esri World Imagery (`maxNativeZoom 19`, `maxZoom 22`), участки рисуются на canvas-тайлах `L.GridLayer` с сеточным индексом (ячейка — тайл 20-го зума) для наведения и клика. Стили: есть надписи в реестре (фиолетовый), нет надписей в реестре (`has_tombstone = 0`, бирюзовый пунктир), колумбарий (`grave_type = 2`), найден поиском (все результаты `q` на этом кладбище, до 5000; мельче 18-го зума — точками), выбранный. Подписи участков (кварталов) с 16-го зума, номеров мест — с 21-го. Карточка участка по щелчку — из `/api/search?global_id=`, вёрстка и кнопки копирования (тот же текст в буфере) — как у карточки результата поиска; номер участка ведёт на `/?cemetery_id=<id>&place_number=<участок>`, `global_id` — на `/?global_id=<id>`. Ширина попапа — 452 px области содержимого (замер: ФИО 95% надписей с датами помещаются в одну строку), но не шире карты минус 70 px. Вкладка карты шлёт свой heartbeat.
+   - `GET /api/cemetery/<id>/geometry` — JSON (gzip при `Accept-Encoding: gzip`): `cemetery_id`, `name`, `plots_total` (все участки кладбища, включая без контура), `sections` (уникальные номера участков), по каждому участку с контуром — `gid`, `kind` (`0` — с надписью, `1` — без надгробия/надписи, `2` — колумбарий), `section` (индекс в `sections` или `-1`), `number` (последний сегмент шифра), `ring_len`; `rings` — склеенные BLOB контуров в base64 (раскодирует браузер). Ответ кэшируется в памяти сервера до следующего импорта или очистки базы.
    - Экспорт результатов поиска (`GET /api/export.csv`) отдаётся файлом `burials-export-ГГГГ-ММ-ДД_ЧЧ-ММ-СС.csv` (локальное время сервера).
 3. **Диагностическое логирование (`src/diag.py`, папка `logs/`)**:
    - Ротируемый лог `logs/app.log` (`1 МБ × 2` файла, `UTF-8`), фиксирующий паспорт окружения при старте, все стадии импорта, поисковые запросы, а также JS-ошибки из браузера (`POST /api/client/error`).

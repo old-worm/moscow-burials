@@ -19,7 +19,6 @@ from src.models import (
     SearchResponse,
 )
 from src.parser import (
-    build_epoisk_map_url,
     build_extra_map_urls,
     build_urls,
     format_grave_type,
@@ -1384,7 +1383,6 @@ def search_plots(
             area = float(row["area"]) if row["area"] is not None else None
             ya_url, google_url = build_urls(gid, lon, lat)
             _, osm_url, nakarte_url = build_extra_map_urls(lon, lat)
-            epoisk_map_url = build_epoisk_map_url(gid, cname)
 
             results.append(
                 PlotResult(
@@ -1404,7 +1402,6 @@ def search_plots(
                     google_url=google_url,
                     osm_url=osm_url,
                     nakarte_url=nakarte_url,
-                    epoisk_map_url=epoisk_map_url,
                     persons=persons_by_gid.get(gid, []),
                 )
             )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import io
 import json
@@ -23,6 +24,7 @@ import zipfile
 from scripts.web import _is_our_server_running, resolve_app_data_dirs
 from src.db import clear_db, migrate_legacy_db_file
 from src.diag import save_and_reveal_diagnostic_zip, setup_app_logging
+from src.geometry import decode_ring, encode_ring, extract_outer_ring
 from src.importer import (
     DataValidationError,
     ImportCancelledError,
@@ -35,10 +37,7 @@ from src.importer import (
 )
 from src.models import PersonFilter, SearchQuery
 from src.parser import (
-    EPOISK_CEMETERY_SLUGS,
-    build_epoisk_map_url,
     build_urls,
-    cemetery_name_to_epoisk_slug,
     deduplicate_inscriptions,
     extract_geo_info,
     format_display_inscription,
@@ -170,7 +169,7 @@ class ParserEdgeCasesTest(unittest.TestCase):
 
 
 class ImportMergeAndSearchTest(unittest.TestCase):
-    """Интеграционная проверка слияния источников, логики epoisk.ru/burmsk/ и веб-сервера."""
+    """Интеграционная проверка слияния источников, правил поиска и веб-сервера."""
 
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
@@ -280,10 +279,6 @@ class ImportMergeAndSearchTest(unittest.TestCase):
         self.assertEqual(
             plot.ya_url,
             "https://yandex.ru/maps/?ll=37.646267%2C55.817819&lang=ru&mode=search&text=55.817819%2C37.646267&z=17",
-        )
-        self.assertEqual(
-            plot.epoisk_map_url,
-            "https://epoisk.ru/burmsk/cemetery/alekseevskoe/map/?gid=2606331479",
         )
         self.assertEqual(
             plot.google_url,
@@ -1663,48 +1658,191 @@ class InputValidationTest(unittest.TestCase):
         self.assertEqual(get_db_meta(self.db_path)["total_plots"], 0)
 
 
-class EpoiskMapUrlTest(unittest.TestCase):
-    """Проверка явного справочника URL-слагов схем кладбищ epoisk.ru."""
+class PlotGeometryTest(unittest.TestCase):
+    """Извлечение, кодирование и слияние контуров участков."""
 
-    def test_arkhangelskoe_and_special_slugs(self) -> None:
-        """Архангельское/Николо-Архангельское и кладбища с х/щ/точками дают точные URL epoisk.ru."""
-        expected_na = (
-            "https://epoisk.ru/burmsk/cemetery/"
-            "nikolo-arhangelskoe-tsentralnoe-nikolo-arhangelskoe-vostochnoe/map/?gid=12345"
-        )
-        for name in (
-            "Архангельское",
-            "  АРХАНГЕЛЬСКОЕ  ",
-            "Архангельское (Центральное)",
-            "Архангельское (Восточное)",
-            "Николо-Архангельское",
-            "Николо-Архангельское (Центральное)",
-            "Николо-Архангельское (Восточное)",
-            "Николо-Архангельское (Центральное), Николо-Архангельское (Восточное)",
-        ):
-            self.assertEqual(build_epoisk_map_url(12345, name), expected_na)
+    RING = [
+        (37.646275566, 55.817814509),
+        (37.646255936, 55.817816769),
+        (37.646258643, 55.817824005),
+        (37.64627797, 55.817821853),
+    ]
 
-        self.assertEqual(cemetery_name_to_epoisk_slug("Химкинское"), "himkinskoe")
-        self.assertEqual(cemetery_name_to_epoisk_slug("Хованское (Центральное)"), "hovanskoe-tsentralnoe")
-        self.assertEqual(cemetery_name_to_epoisk_slug("Щербинское"), "scherbinskoe")
-        self.assertEqual(cemetery_name_to_epoisk_slug("Товарищево-1"), "tovarischevo-1")
-        self.assertEqual(
-            cemetery_name_to_epoisk_slug("Никольское (п.Вороновское)"),
-            "nikolskoe-pvoronovskoe",
-        )
-        self.assertEqual(
-            cemetery_name_to_epoisk_slug("Ивановское (п.Сосенское)"),
-            "ivanovskoe-psosenskoe",
-        )
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp_dir.name)
+        self.db_path = self.root / "geo.db"
 
-    def test_unknown_cemetery_returns_none_and_dict_keys_are_normalized(self) -> None:
-        """Неизвестные кладбища возвращают None, а ключи/значения справочника нормализованы."""
-        self.assertIsNone(build_epoisk_map_url(12345, "Несуществующее кладбище"))
-        self.assertIsNone(build_epoisk_map_url(12345, ""))
-        self.assertIsNone(build_epoisk_map_url(12345, None))
-        for key, slug in EPOISK_CEMETERY_SLUGS.items():
-            self.assertEqual(key, " ".join(key.strip().lower().split()))
-            self.assertRegex(slug, r"^[a-z0-9-]+$")
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    @staticmethod
+    def _poi(ring: list[tuple[float, float]]) -> str:
+        """Строка geoData в формате Apache POI (как в xlsx/csv-выгрузках)."""
+        closed = [*ring, ring[0]]
+        pts = ", ".join(f"[{lon}, {lat}]" for lon, lat in closed)
+        return f"{{coordinates=[[{pts}]], type=Polygon}}"
+
+    def _write_csv(self, name: str, ring: list[tuple[float, float]] | None) -> Path:
+        path = self.root / name
+        geo = self._poi(ring) if ring is not None else ""
+        path.write_text(
+            "PlaceNumber;GraveType;HasTombstone;Inscription;Cemetery;global_id;geoData\n"
+            f'"ЗИ/002/3.3/1667";"гробом в землю";"да";"";"Алексеевское";"2606331479";"{geo}"\n',
+            encoding="utf-8",
+        )
+        return path
+
+    def _stored_ring(self) -> list[tuple[float, float]] | None:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            row = conn.execute(
+                "SELECT ring FROM plot_geometry WHERE global_id = 2606331479"
+            ).fetchone()
+        finally:
+            conn.close()
+        return decode_ring(row[0]) if row else None
+
+    def _assert_ring_close(self, got, expected) -> None:
+        self.assertEqual(len(got), len(expected))
+        for (lon, lat), (elon, elat) in zip(got, expected):
+            self.assertAlmostEqual(lon, elon, delta=1e-7)
+            self.assertAlmostEqual(lat, elat, delta=1e-7)
+
+    def test_encode_decode_roundtrip_is_compact(self) -> None:
+        """Кодирование без потерь сверх 1e-7° и укладывается в ~20–30 байт."""
+        blob = encode_ring(self.RING)
+        self.assertLessEqual(len(blob), 30)
+        self._assert_ring_close(decode_ring(blob), self.RING)
+        west = [(-0.1, -51.5), (-0.1000001, -51.5000002), (-0.09, -51.49)]
+        self._assert_ring_close(decode_ring(encode_ring(west)), west)
+
+    def test_broken_blob_and_short_ring_raise(self) -> None:
+        """Обрезанные данные и кольцо меньше трёх вершин — ошибка, а не тихий мусор."""
+        blob = encode_ring(self.RING)
+        with self.assertRaises(ValueError):
+            decode_ring(blob[:-1])
+        with self.assertRaises(ValueError):
+            encode_ring(self.RING[:2])
+
+    def test_extract_outer_ring_formats(self) -> None:
+        """Polygon (dict и строка POI), MultiPolygon (наибольший), Point и мусор."""
+        closed = [list(pt) for pt in [*self.RING, self.RING[0]]]
+        poly = {"type": "Polygon", "coordinates": [closed]}
+        self.assertEqual(extract_outer_ring(poly), self.RING)
+        self.assertEqual(extract_outer_ring(self._poi(self.RING)), self.RING)
+
+        small = [[37.0, 55.0], [37.00001, 55.0], [37.0, 55.00001], [37.0, 55.0]]
+        multi = {"type": "MultiPolygon", "coordinates": [[small], [closed]]}
+        big = [[37.0, 55.0], [37.001, 55.0], [37.0, 55.001], [37.0, 55.0]]
+        multi_big_first = {"type": "MultiPolygon", "coordinates": [[big], [closed]]}
+        self.assertEqual(extract_outer_ring(multi), self.RING)
+        self.assertEqual(len(extract_outer_ring(multi_big_first)), 3)
+
+        point = {"type": "Point", "coordinates": [37, 55]}
+        degenerate = {"type": "Polygon", "coordinates": [[[1, 2]]]}
+        self.assertIsNone(extract_outer_ring(point))
+        self.assertIsNone(extract_outer_ring(degenerate))
+        self.assertIsNone(extract_outer_ring(""))
+        self.assertIsNone(extract_outer_ring(None))
+
+    def test_import_merge_follows_freshness_rules(self) -> None:
+        """Контур сливается по тем же правилам, что lon/lat/area."""
+        shifted = [(lon + 0.00001, lat) for lon, lat in self.RING]
+        no_geo_new = self._write_csv("dump_2025-01-01.csv", None)
+        old_geo = self._write_csv("dump_2024-01-01.csv", self.RING)
+        new_geo = self._write_csv("dump_2026-01-01.csv", shifted)
+
+        # Свежий источник без контура, затем старый с контуром — старый дополняет пустое.
+        import_file(no_geo_new, self.db_path)
+        self.assertIsNone(self._stored_ring())
+        st = import_file(old_geo, self.db_path)
+        self.assertEqual(st.plots_updated, 1)
+        self._assert_ring_close(self._stored_ring(), self.RING)
+
+        # Ещё более свежий источник с другим контуром — перезаписывает.
+        import_file(new_geo, self.db_path)
+        self._assert_ring_close(self._stored_ring(), shifted)
+
+        # Повторный импорт старого — контур не трогает и обновлений не считает.
+        st = import_file(old_geo, self.db_path)
+        self.assertEqual(st.plots_updated, 0)
+        self._assert_ring_close(self._stored_ring(), shifted)
+
+        # Очистка базы удаляет и контуры.
+        clear_db(self.db_path)
+        self.assertIsNone(self._stored_ring())
+
+    def test_geometry_api_and_map_page(self) -> None:
+        """/api/cemetery/<id>/geometry отдаёт контуры (gzip), страница карты и Leaflet раздаются."""
+        csv_path = self.root / "dump_2025-01-01.csv"
+        csv_path.write_text(
+            "PlaceNumber;GraveType;HasTombstone;Inscription;Cemetery;global_id;geoData\n"
+            f'"ЗИ/002/3.3/1667";"урной в землю";"да";"Inscription:Щукина Людмила,1954,2015";'
+            f'"Алексеевское";"2606331479";"{self._poi(self.RING)}"\n'
+            '"ЗИ/002/3.3/1668";"колумбарий";"нет";"";"Алексеевское";"2606331480";""\n',
+            encoding="utf-8",
+        )
+        import_file(csv_path, self.db_path)
+        # База старой версии: таблицы контуров нет — сервер создаёт её при запуске.
+        old_db = self.root / "old.db"
+        shutil.copy(self.db_path, old_db)
+        conn = sqlite3.connect(old_db)
+        conn.execute("DROP TABLE plot_geometry")
+        conn.commit()
+        conn.close()
+
+        def fetch_geometry(base: str, cid: int) -> dict:
+            req = urllib.request.Request(
+                f"{base}/api/cemetery/{cid}/geometry",
+                headers={"Accept-Encoding": "gzip"},
+            )
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.headers.get("Content-Encoding"), "gzip")
+                return json.loads(gzip.decompress(resp.read()).decode("utf-8"))
+
+        for db, expected_rings in ((self.db_path, 1), (old_db, 0)):
+            srv = create_http_server(db, host="127.0.0.1", port=0)
+            host, port = srv.server_address[:2]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                base = f"http://{host}:{port}"
+                cid = json.loads(urllib.request.urlopen(f"{base}/api/meta").read())[
+                    "cemeteries"
+                ][0]["id"]
+                data = fetch_geometry(base, cid)
+                self.assertEqual(data["name"], "Алексеевское")
+                self.assertEqual(data["plots_total"], 2)
+                self.assertEqual(len(data["gid"]), expected_rings)
+                if expected_rings:
+                    self.assertEqual(data["gid"], [2606331479])
+                    self.assertEqual(data["number"], ["1667"])
+                    self.assertEqual(data["sections"], ["3.3"])
+                    blob = base64.b64decode(data["rings"])
+                    self.assertEqual(len(blob), data["ring_len"][0])
+                    self._assert_ring_close(decode_ring(blob), self.RING)
+
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/api/cemetery/999999/geometry")
+                self.assertEqual(ctx.exception.code, 404)
+                ctx.exception.close()
+
+                with urllib.request.urlopen(f"{base}/map") as resp:
+                    html = resp.read().decode("utf-8")
+                self.assertIn("/static/map.js", html)
+                self.assertNotIn("{{APP_VERSION}}", html)
+                for path in (
+                    "/static/map.js",
+                    "/static/map.css",
+                    "/static/vendor/leaflet/leaflet.js",
+                    "/static/vendor/leaflet/leaflet.css",
+                    "/static/vendor/leaflet/images/layers.png",
+                ):
+                    with urllib.request.urlopen(f"{base}{path}") as resp:
+                        self.assertEqual(resp.status, 200, path)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

@@ -809,6 +809,16 @@ function clearDateErrors() {
   }
 }
 
+// Параметры последнего поиска (без пагинации) — для подсветки найденного на карте кладбища.
+let lastSearchQs = "";
+
+// Пустой участок: речь о данных реестра, а не о том, что на месте ничего нет.
+function noPersonsText(plot) {
+  return plot.has_tombstone
+    ? "Надписи с этого участка в реестр не внесены"
+    : "В базе данных нет сведений о надгробии и надписях этого участка";
+}
+
 function collectParams(offsetVal) {
   const params = new URLSearchParams();
   const fields = [
@@ -868,6 +878,9 @@ async function runSearch(offsetVal = 0) {
   const urlParams = new URLSearchParams(params);
   urlParams.delete("limit");
   const newQuery = urlParams.toString();
+  const searchOnly = new URLSearchParams(urlParams);
+  searchOnly.delete("offset");
+  lastSearchQs = searchOnly.toString();
   const newUrl = newQuery ? `${window.location.pathname}?${newQuery}` : window.location.pathname;
   window.history.replaceState(null, "", newUrl);
 
@@ -1045,12 +1058,12 @@ function renderResults(data) {
       `;
       personsHtml = `<ul class="inscriptions-list">${items}</ul>${blockFooterHtml}`;
     } else {
-      personsHtml = `<span style="color:var(--muted-fg);font-style:italic;">Надмогильное сооружение / надписи отсутствуют</span>`;
+      personsHtml = `<span style="color:var(--muted-fg);font-style:italic;">${escapeHtml(noPersonsText(plot))}</span>`;
     }
 
-    const epoiskMapHtml = plot.epoisk_map_url
-      ? `<a class="ext-link" style="grid-column: 1 / -1;" href="${escapeHtml(plot.epoisk_map_url)}" target="_blank" rel="noopener noreferrer" title="Интерактивная схема кладбища на epoisk.ru с выделением участка">Схема кладбища (epoisk)</a>`
-      : "";
+    const mapQs = new URLSearchParams({ cemetery: String(plot.cemetery_id), gid: String(plot.global_id) });
+    if (lastSearchQs) mapQs.set("q", lastSearchQs);
+    const mapLinkHtml = `<a class="ext-link map-link" style="grid-column: 1 / -1;" href="/map?${escapeHtml(mapQs.toString())}" target="_blank" rel="noopener" title="Карта кладбища с контурами участков из вашей базы; найденные участки подсвечены">На карте</a>`;
     const yaLinkHtml = plot.ya_url
       ? `<a class="ext-link" href="${escapeHtml(plot.ya_url)}" target="_blank" rel="noopener noreferrer">Яндекс.Карты</a>`
       : "";
@@ -1082,7 +1095,7 @@ function renderResults(data) {
       <td class="persons-cell">${personsHtml}</td>
       <td>
         <div class="links-col">
-          ${epoiskMapHtml}
+          ${mapLinkHtml}
           ${yaLinkHtml}
           ${googleLinkHtml}
           ${osmLinkHtml}

@@ -1,0 +1,333 @@
+:root {
+  --fg: #0f172a;
+  --muted-fg: #64748b;
+  --border: #e2e8f0;
+  --bg: #f8fafc;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  height: 100%;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  font-size: 14px;
+  color: var(--fg);
+  background: var(--bg);
+}
+body {
+  display: flex;
+  flex-direction: column;
+}
+.map-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  background: #fff;
+}
+.map-back {
+  color: var(--fg);
+  text-decoration: none;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.map-back:hover { text-decoration: underline; }
+.map-cemetery {
+  max-width: 420px;
+  min-width: 200px;
+  padding: 4px 6px;
+  font-size: 14px;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  background: #fff;
+}
+.map-status {
+  color: var(--muted-fg);
+  font-size: 13px;
+}
+.map-notice {
+  padding: 8px 12px;
+  background: #fef3c7;
+  color: #92400e;
+  border-bottom: 1px solid #fcd34d;
+  font-size: 13px;
+}
+.map-canvas {
+  flex: 1;
+  min-height: 0;
+}
+
+/* Легенда */
+.map-legend {
+  background: rgba(255, 255, 255, 0.92);
+  padding: 6px 8px;
+  border-radius: 6px;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.map-legend-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.map-legend-swatch {
+  display: inline-block;
+  width: 16px;
+  height: 10px;
+  border: 1.5px solid;
+  border-radius: 2px;
+}
+
+/* Кнопка «к участку» */
+.map-to-plot {
+  background: #fff;
+  border: none;
+  padding: 5px 9px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.map-to-plot:hover { background: #f1f5f9; }
+
+/* Подписи участков (кварталов) */
+.section-label {
+  background: transparent;
+  border: none;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+  color: #4c1d95;
+  text-shadow: 0 0 3px #fff, 0 0 3px #fff, 0 0 3px #fff;
+  pointer-events: none;
+}
+
+/* Попап с карточкой участка — в стиле карточек результатов поиска (styles.css) */
+.leaflet-popup-content-wrapper {
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.12), 0 1px 3px rgba(15, 23, 42, 0.08);
+  padding: 0;
+}
+.leaflet-popup-content {
+  margin: 12px 14px;
+  font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+  color: var(--fg);
+}
+.leaflet-popup-tip { box-shadow: 0 3px 8px rgba(15, 23, 42, 0.1); }
+.leaflet-container a.leaflet-popup-close-button {
+  color: #94a3b8;
+  top: 4px;
+  right: 4px;
+}
+.leaflet-container a.leaflet-popup-close-button:hover { color: var(--fg); }
+.plot-popup-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 16px 4px 0;
+}
+.plot-popup-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+.plot-popup-meta {
+  font-size: 12px;
+  color: var(--muted-fg);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-bottom: 8px;
+}
+.plot-popup-meta code {
+  font-size: 11.5px;
+  background: #f1f5f9;
+  padding: 0 4px;
+  border-radius: 3px;
+}
+.leaflet-container a.plot-popup-inline-link {
+  color: var(--fg);
+  font-weight: 700;
+  text-decoration: none;
+  border-bottom: 1px dashed #94a3b8;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+.leaflet-container a.plot-popup-inline-link:hover {
+  color: #2563eb;
+  background: #eff6ff;
+  border-bottom-color: #2563eb;
+}
+.leaflet-container a.plot-popup-inline-link code {
+  font-weight: 400;
+  color: inherit;
+}
+.plot-popup-persons-block {
+  border-top: 1px solid var(--border);
+  padding-top: 6px;
+}
+/* Список выступает на 6 px влево и вправо: текст строк (у них отступ 6 px под подсветку
+   при наведении) стоит на одной линии со сведениями об участке. */
+.plot-popup-persons {
+  list-style: none;
+  margin: 0 -6px;
+  padding: 0;
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+/* Строка персоны — inline-block, как .inscription-item на главной странице: при копировании
+   выделения ФИО и даты остаются в одной строке через пробел (у flex-элементов был бы перевод строки). */
+.plot-popup-person {
+  display: block;
+  padding: 3px 6px;
+  border-radius: 4px;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: #334155;
+}
+.plot-popup-fio {
+  display: inline-block;
+  width: calc(100% - 200px);
+  vertical-align: baseline;
+  word-break: break-word;
+}
+.plot-popup-fio.full-width {
+  width: calc(100% - 30px);
+}
+.plot-popup-fio.empty-fio {
+  color: var(--muted-fg);
+  font-style: italic;
+}
+.plot-popup-person .copy-person-btn {
+  margin-left: 5px;
+  vertical-align: middle;
+}
+.plot-popup-person:hover { background: #f8fafc; }
+.plot-popup-dates {
+  display: inline-block;
+  width: 165px;
+  text-align: right;
+  vertical-align: baseline;
+  font-size: 13px;
+  color: var(--muted-fg);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* Кнопки копирования — как в styles.css главной страницы */
+.plot-popup .copy-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #94a3b8;
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+  opacity: 0;
+  transition: color 0.12s, background-color 0.12s, opacity 0.12s;
+}
+.plot-popup-info:hover .copy-plot-btn,
+.plot-popup-person:hover .copy-person-btn,
+.plot-popup .copy-icon-btn:focus-visible {
+  opacity: 0.7;
+}
+.plot-popup .copy-icon-btn:hover {
+  opacity: 1 !important;
+  color: var(--fg);
+  background: #e2e8f0;
+}
+.plot-popup .copy-icon-btn.copied {
+  color: #16a34a;
+  background: #dcfce7;
+  opacity: 1 !important;
+}
+.plot-popup-persons-footer {
+  display: flex;
+  margin-top: 4px;
+  padding-left: 0;
+  min-height: 18px;
+}
+.plot-popup .copy-block-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  margin-left: -6px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #94a3b8;
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  user-select: none;
+  opacity: 0;
+  transition: color 0.12s, background-color 0.12s, opacity 0.12s;
+}
+.plot-popup-persons-block:hover .copy-block-btn,
+.plot-popup .copy-block-btn:focus-visible {
+  opacity: 0.85;
+}
+.plot-popup .copy-block-btn:hover {
+  opacity: 1 !important;
+  color: var(--fg);
+  background: #f1f5f9;
+}
+.plot-popup .copy-block-btn.copied {
+  color: #16a34a;
+  background: #f0fdf4;
+  opacity: 1 !important;
+}
+.plot-popup-note {
+  color: var(--muted-fg);
+  font-style: italic;
+  font-size: 13px;
+}
+.plot-popup-links {
+  user-select: none; /* при выделении всего попапа подписи кнопок не попадают в буфер */
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 5px;
+  margin-top: 10px;
+}
+.plot-popup-links .plot-popup-link-wide {
+  grid-column: 1 / -1;
+}
+.leaflet-container .plot-popup-links a.ext-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: #fff;
+  color: var(--fg);
+  text-decoration: none;
+  font-size: 11.5px;
+  font-weight: 500;
+}
+.leaflet-container .plot-popup-links a.ext-link:hover {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+}
+
+.server-stopped {
+  position: fixed;
+  inset: 0;
+  z-index: 2000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.55);
+  color: #fff;
+  font-size: 16px;
+  text-align: center;
+  padding: 24px;
+}

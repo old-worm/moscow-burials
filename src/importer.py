@@ -31,6 +31,7 @@ from src.db import (
     open_search_db,
     rebuild_fts_indexes,
 )
+from src.geometry import encode_ring, extract_outer_ring
 from src.models import ImportStats, PlotRecord
 from src.parser import (
     deduplicate_inscriptions,
@@ -631,6 +632,7 @@ def _build_plot_record(
     lon, lat, area = extract_geo_info(
         fields.get("geoData"), fields.get("geodata_center")
     )
+    outer_ring = extract_outer_ring(fields.get("geoData"))
 
     return PlotRecord(
         global_id=global_id,
@@ -644,6 +646,7 @@ def _build_plot_record(
         lon=lon,
         lat=lat,
         area=area,
+        ring=encode_ring(outer_ring) if outer_ring is not None else None,
     )
 
 
@@ -1510,6 +1513,7 @@ def _flush_batch(
             existing.lon = existing.lon if existing.lon is not None else item.lon
             existing.lat = existing.lat if existing.lat is not None else item.lat
             existing.area = existing.area if existing.area is not None else item.area
+            existing.ring = existing.ring if existing.ring is not None else item.ring
             existing.inscriptions.extend(item.inscriptions)
 
     existing_plots: dict[int, dict[str, Any]] = {}
@@ -1522,8 +1526,10 @@ def _flush_batch(
             f"""
             SELECT
                 global_id, cemetery_id, place_number, plot_section,
-                grave_type, has_tombstone, person_count, lon, lat, area, source_date
+                grave_type, has_tombstone, person_count, lon, lat, area, source_date,
+                g.ring
             FROM plots
+            LEFT JOIN plot_geometry AS g USING (global_id)
             WHERE global_id IN ({placeholders})
             """,
             gids,
@@ -1540,6 +1546,7 @@ def _flush_batch(
                 "lat": float(r[8]) if r[8] is not None else None,
                 "area": float(r[9]) if r[9] is not None else None,
                 "source_date": r[10],
+                "ring": bytes(r[11]) if r[11] is not None else None,
             }
 
         if existing_plots:
@@ -1557,6 +1564,7 @@ def _flush_batch(
     plots_to_upsert: list[tuple[Any, ...]] = []
     gids_to_clear_persons: list[tuple[int]] = []
     persons_to_insert: list[tuple[Any, ...]] = []
+    rings_to_upsert: list[tuple[int, bytes]] = []
 
     inserted_count = 0
     updated_count = 0
@@ -1590,6 +1598,8 @@ def _flush_batch(
             )
             for line in dedup_new:
                 persons_to_insert.append(_person_tuple(gid, line))
+            if plot.ring is not None:
+                rings_to_upsert.append((gid, plot.ring))
         else:
             old_date: str | None = old_plot["source_date"]
             old_lines = existing_lines_by_gid.get(gid, [])
@@ -1625,6 +1635,9 @@ def _flush_batch(
                 merged_area = (
                     old_plot["area"] if old_plot["area"] is not None else plot.area
                 )
+                merged_ring = (
+                    old_plot["ring"] if old_plot["ring"] is not None else plot.ring
+                )
                 merged_date = old_date
             else:
                 # Новый источник свежее или равной даты актуальности:
@@ -1648,6 +1661,7 @@ def _flush_batch(
                 merged_lon = plot.lon if plot.lon is not None else old_plot["lon"]
                 merged_lat = plot.lat if plot.lat is not None else old_plot["lat"]
                 merged_area = plot.area if plot.area is not None else old_plot["area"]
+                merged_ring = plot.ring if plot.ring is not None else old_plot["ring"]
                 merged_date = source_date if new_is_newer else (source_date or old_date)
 
             if new_is_newer:
@@ -1705,7 +1719,10 @@ def _flush_batch(
                 or merged_area != old_plot["area"]
                 or merged_date != old_plot["source_date"]
             )
-            if plot_changed or need_replace_persons:
+            ring_changed = merged_ring != old_plot["ring"]
+            if ring_changed and merged_ring is not None:
+                rings_to_upsert.append((gid, merged_ring))
+            if plot_changed or need_replace_persons or ring_changed:
                 updated_count += 1
                 if plot_changed:
                     plots_to_upsert.append(
@@ -1759,6 +1776,15 @@ def _flush_batch(
                 source_date = excluded.source_date
             """,
             plots_to_upsert,
+        )
+
+    if rings_to_upsert:
+        conn.executemany(
+            """
+            INSERT INTO plot_geometry (global_id, ring) VALUES (?, ?)
+            ON CONFLICT(global_id) DO UPDATE SET ring = excluded.ring
+            """,
+            rings_to_upsert,
         )
 
     if gids_to_clear_persons:

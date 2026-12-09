@@ -39,6 +39,12 @@ CREATE TABLE IF NOT EXISTS plots (
     source_date TEXT
 );
 
+-- Контуры участков (src/geometry.py); участки без контура сюда не попадают.
+CREATE TABLE IF NOT EXISTS plot_geometry (
+    global_id INTEGER PRIMARY KEY REFERENCES plots(global_id),
+    ring BLOB NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS import_history (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     sha256 TEXT NOT NULL UNIQUE,
@@ -277,6 +283,7 @@ def clear_db(db_path: str | Path) -> None:
         try:
             conn.executescript("""
                 DELETE FROM persons;
+                DELETE FROM plot_geometry;
                 DELETE FROM plots;
                 DELETE FROM cemeteries;
                 DELETE FROM import_history;

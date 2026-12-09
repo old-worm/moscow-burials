@@ -52,6 +52,7 @@ class PlotRecord:
         lon: Долгота точки захоронения (если есть).
         lat: Широта точки захоронения (если есть).
         area: Площадь участка в кв. м (если есть).
+        ring: Внешний контур участка, закодированный src.geometry.encode_ring (если есть).
     """
 
     global_id: int
@@ -65,6 +66,7 @@ class PlotRecord:
     lon: float | None = None
     lat: float | None = None
     area: float | None = None
+    ring: bytes | None = None
 
 
 @dataclass
@@ -220,7 +222,6 @@ class PlotResult:
         google_url: Ссылка на Google Maps (если есть координаты).
         osm_url: Ссылка на OpenStreetMap (если есть координаты).
         nakarte_url: Ссылка на nakarte.me со слоем Bing Satellite (если есть координаты).
-        epoisk_map_url: Ссылка на схему кладбища epoisk.ru с выделением участка.
         persons: Полный список надписей на этом участке.
     """
 
@@ -240,7 +241,6 @@ class PlotResult:
     google_url: str | None = None
     osm_url: str | None = None
     nakarte_url: str | None = None
-    epoisk_map_url: str | None = None
     persons: list[PersonResult] = field(default_factory=list)
 
 
