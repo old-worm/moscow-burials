@@ -115,6 +115,7 @@ window.addEventListener("unhandledrejection", (e) => {
 });
 
 function setView(mode) {
+  document.getElementById("pageLoader").hidden = true;
   const importPanel = document.getElementById("importPanel");
   const searchView = document.getElementById("searchView");
   const toggleBtn = document.getElementById("toggleImportBtn");
@@ -263,6 +264,13 @@ async function loadMeta() {
     }
   } catch (err) {
     badge.textContent = "Ошибка чтения метаданных БД";
+    const loader = document.getElementById("pageLoader");
+    if (!loader.hidden) {
+      loader.classList.add("failed");
+      document.getElementById("pageLoaderText").innerHTML =
+        'Не удалось прочитать базу данных. Обновите страницу; если ошибка повторится — ' +
+        '<a href="/api/log.zip" download="moscow-burials-diagnostic.zip">скачайте лог</a>.';
+    }
     if (err instanceof TypeError) {
       showServerStoppedOverlay(false);
     }
