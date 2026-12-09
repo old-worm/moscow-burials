@@ -218,17 +218,18 @@ code {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
-/* Возраст при наведении: текст из data-age в ::after — его нет ни в выделении, ни в буфере обмена. */
+/* Возраст при наведении: текст из data-age в ::before — его нет ни в выделении, ни в буфере обмена.
+   Бейдж стоит внутри колонки дат, в её свободной левой части; flex-end выталкивает
+   лишнее влево, так что сами даты остаются на месте. */
 .plot-popup-dates {
-  position: relative;
+  display: inline-flex;
+  justify-content: flex-end;
+  align-items: baseline;
 }
-.plot-popup-person:hover .plot-popup-dates[data-age]::after {
+.plot-popup-person:hover .plot-popup-dates[data-age]::before {
   content: attr(data-age);
-  position: absolute;
-  right: calc(100% + 6px);
-  top: 50%;
-  transform: translateY(-50%);
-  padding: 0 6px;
+  margin-right: 5px;
+  padding: 0 5px;
   border-radius: 4px;
   background: #f1f5f9;
   border: 1px solid #e2e8f0;
@@ -239,7 +240,6 @@ code {
   white-space: nowrap;
   pointer-events: none;
   user-select: none;
-  z-index: 2;
 }
 /* Кнопки копирования — как в styles.css главной страницы */
 .plot-popup .copy-icon-btn {
