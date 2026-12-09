@@ -1728,11 +1728,10 @@ class InputValidationTest(unittest.TestCase):
 
         # Размер файла (~45 КБ) превышает и чанк (4 КБ), и лимит буфера (16 КБ):
         # раньше однострочный файл крупнее JSON_MAX_BUFFER_SIZE падал с синтаксической ошибкой.
-        with (
-            patch("src.importer.JSON_READ_CHUNK_SIZE", 4096),
-            patch("src.importer.JSON_MAX_BUFFER_SIZE", 16384),
-        ):
-            stats = import_file(minified_path, self.db_path)
+        # Вложенные with, а не with (...): скобочная форма — синтаксис 3.10+, тесты идут и на 3.8.
+        with patch("src.importer.JSON_READ_CHUNK_SIZE", 4096):
+            with patch("src.importer.JSON_MAX_BUFFER_SIZE", 16384):
+                stats = import_file(minified_path, self.db_path)
 
         self.assertEqual(stats.plots_seen, 120)
         self.assertEqual(stats.plots_inserted, 120)
