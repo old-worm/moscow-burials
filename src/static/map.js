@@ -1,34 +1,29 @@
 "use strict";
 
 // Карта кладбища: все участки из базы пользователя рисуются на canvas-тайлах.
-// Адрес: /map?cemetery=<id>[&gid=<global_id>][&q=<параметры поиска>]#map=<z>/<lat>/<lon>[&layer=sat]
+// Адрес: /map?cemetery=<id>[&gid=<global_id>]#map=<z>/<lat>/<lon>[&layer=sat]
 
 const COORD_SCALE = 1e7;
 const INDEX_CELL_ZOOM = 20; // размер ячейки сеточного индекса — тайл 20-го зума
 const PLOTS_MIN_ZOOM = 13; // мельче участки не рисуются
 const NUMBER_LABEL_ZOOM = 21; // с этого зума подписываются номера мест (на 20-м они слипаются)
 const SECTION_LABEL_ZOOM = 16; // с этого зума подписываются участки (кварталы)
-const HIT_DOT_MAX_ZOOM = 18; // мельче этого зума найденные участки отмечаются точками
-const MAX_SEARCH_HITS = 5000;
-const SEARCH_PAGE = 1000;
 
 const KIND_REGULAR = 0;
 const KIND_NO_TOMBSTONE = 1;
 const KIND_COLUMBARIUM = 2;
-const STYLE_HIT = 3;
 
 const STYLES = {
   [KIND_REGULAR]: { stroke: "#7c3aed", fill: "rgba(124, 58, 237, 0.16)", dash: null, label: "Есть надписи в реестре" },
   [KIND_NO_TOMBSTONE]: { stroke: "#06b6d4", fill: "rgba(6, 182, 212, 0.16)", dash: [4, 3], label: "Нет надписей в реестре" },
   [KIND_COLUMBARIUM]: { stroke: "#e8790c", fill: "rgba(232, 121, 12, 0.22)", dash: null, label: "Колумбарий" },
-  [STYLE_HIT]: { stroke: "#b45309", fill: "rgba(250, 204, 21, 0.75)", dash: null, label: "Найден поиском" },
 };
-const SELECTED_STYLE = { color: "#d9534f", weight: 3, fill: false, interactive: false };
+// Выбранный участок: красная рамка и жёлтая заливка (видна и на мелких зумах)
+const SELECTED_STYLE = { color: "#d9534f", weight: 3, fill: true, fillColor: "#facc15", fillOpacity: 0.75, interactive: false };
 const HOVER_STYLE = { color: "#4c1d95", weight: 3, fill: false, interactive: false };
 
 const params = new URLSearchParams(window.location.search);
 const cemeteryId = parseInt(params.get("cemetery") || "", 10) || null;
-const searchQs = params.get("q") || "";
 let selectedGid = parseInt(params.get("gid") || "", 10) || null;
 
 // ---------------------------------------------------------------------------
@@ -248,11 +243,10 @@ function plotBounds(plots, i) {
 // Слой участков: каждый тайл — canvas, на нём рисуются участки, пересекающие тайл.
 
 const PlotLayer = L.GridLayer.extend({
-  initialize(plots, search, hits, options) {
+  initialize(plots, search, options) {
     L.GridLayer.prototype.initialize.call(this, options);
     this._plots = plots;
     this._search = search;
-    this._hits = hits;
   },
 
   createTile(coords) {
@@ -272,12 +266,12 @@ const PlotLayer = L.GridLayer.extend({
     if (!ids.length) return tile;
 
     const plots = this._plots;
-    const groups = { [KIND_REGULAR]: [], [KIND_NO_TOMBSTONE]: [], [KIND_COLUMBARIUM]: [], [STYLE_HIT]: [] };
+    const groups = { [KIND_REGULAR]: [], [KIND_NO_TOMBSTONE]: [], [KIND_COLUMBARIUM]: [] };
     for (const i of ids) {
-      groups[this._hits.has(i) ? STYLE_HIT : plots.kind[i]].push(i);
+      groups[plots.kind[i]].push(i);
     }
     const lineWidth = coords.z <= 16 ? 0.5 : 1;
-    for (const style of [KIND_NO_TOMBSTONE, KIND_REGULAR, KIND_COLUMBARIUM, STYLE_HIT]) {
+    for (const style of [KIND_NO_TOMBSTONE, KIND_REGULAR, KIND_COLUMBARIUM]) {
       const list = groups[style];
       if (!list.length) continue;
       const st = STYLES[style];
@@ -293,27 +287,11 @@ const PlotLayer = L.GridLayer.extend({
       ctx.fillStyle = st.fill;
       ctx.fill();
       ctx.strokeStyle = st.stroke;
-      ctx.lineWidth = style === STYLE_HIT ? lineWidth * 1.5 : lineWidth;
+      ctx.lineWidth = lineWidth;
       ctx.setLineDash(st.dash || []);
       ctx.stroke();
     }
 
-    // На мелких зумах найденные участки меньше пикселя — отмечаем их точками.
-    if (coords.z < HIT_DOT_MAX_ZOOM && groups[STYLE_HIT].length) {
-      ctx.setLineDash([]);
-      ctx.beginPath();
-      for (const i of groups[STYLE_HIT]) {
-        const x = plots.cx[i] * scale - ox;
-        const y = plots.cy[i] * scale - oy;
-        ctx.moveTo(x + 3, y);
-        ctx.arc(x, y, 3, 0, 2 * Math.PI);
-      }
-      ctx.fillStyle = "#facc15";
-      ctx.fill();
-      ctx.strokeStyle = STYLES[STYLE_HIT].stroke;
-      ctx.lineWidth = 1;
-      ctx.stroke();
-    }
 
     if (coords.z >= NUMBER_LABEL_ZOOM) {
       ctx.setLineDash([]);
@@ -367,12 +345,12 @@ L.control.scale({ imperial: false }).addTo(map);
 const legend = L.control({ position: "bottomleft" });
 legend.onAdd = () => {
   const div = L.DomUtil.create("div", "map-legend");
-  const items = [KIND_REGULAR, KIND_NO_TOMBSTONE, KIND_COLUMBARIUM, STYLE_HIT].map((k) => {
+  const items = [KIND_REGULAR, KIND_NO_TOMBSTONE, KIND_COLUMBARIUM].map((k) => {
     const st = STYLES[k];
     const border = st.dash ? "dashed" : "solid";
     return `<div class="map-legend-item"><span class="map-legend-swatch" style="background:${st.fill};border-color:${st.stroke};border-style:${border}"></span>${st.label}</div>`;
   });
-  items.push(`<div class="map-legend-item"><span class="map-legend-swatch" style="border-color:${SELECTED_STYLE.color};border-width:2.5px"></span>Выбранный участок</div>`);
+  items.push(`<div class="map-legend-item"><span class="map-legend-swatch" style="background:${SELECTED_STYLE.fillColor};border-color:${SELECTED_STYLE.color};border-width:2.5px"></span>Выбранный участок</div>`);
   div.innerHTML = items.join("");
   return div;
 };
@@ -393,7 +371,6 @@ function writeUrl() {
   const q = new URLSearchParams();
   if (cemeteryId) q.set("cemetery", String(cemeteryId));
   if (selectedGid) q.set("gid", String(selectedGid));
-  if (searchQs) q.set("q", searchQs);
   const c = map.getCenter();
   let hash = `map=${map.getZoom()}/${c.lat.toFixed(6)}/${c.lng.toFixed(6)}`;
   if (baseLayerKey === "sat") hash += "&layer=sat";
@@ -607,29 +584,6 @@ async function loadCemeteryList() {
 }
 
 // ---------------------------------------------------------------------------
-// Подсветка всех участков из результатов поиска (на этом кладбище)
-
-async function loadSearchHits(plots, indexByGid) {
-  const hits = new Set();
-  if (!searchQs) return hits;
-  const base = new URLSearchParams(searchQs);
-  base.set("cemetery_id", String(cemeteryId));
-  base.set("limit", String(SEARCH_PAGE));
-  for (let offset = 0; offset < MAX_SEARCH_HITS; offset += SEARCH_PAGE) {
-    base.set("offset", String(offset));
-    const res = await fetch(`/api/search?${base.toString()}`);
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "Ошибка поиска");
-    for (const r of data.results) {
-      const i = indexByGid.get(r.global_id);
-      if (i !== undefined) hits.add(i);
-    }
-    if (!data.has_more) break;
-  }
-  return hits;
-}
-
-// ---------------------------------------------------------------------------
 // Главный сценарий
 
 async function main() {
@@ -670,8 +624,7 @@ async function main() {
   }
   setStatus(`${data.name}: на карте ${formatCount(plots.n)} участков`);
 
-  const hits = new Set();
-  const layer = new PlotLayer(plots, search, hits, { maxZoom: 22, pane: "overlayPane" });
+  const layer = new PlotLayer(plots, search, { maxZoom: 22, pane: "overlayPane" });
   layer.addTo(map);
 
   // Подписи участков (кварталов): центр — среднее центров мест участка.
@@ -804,7 +757,7 @@ async function main() {
     try {
       const plot = await fetchPlot(selectedGid);
       if (plot && plot.lat !== null && plot.lon !== null) {
-        const marker = L.circleMarker([plot.lat, plot.lon], { radius: 8, color: SELECTED_STYLE.color, weight: 3 })
+        const marker = L.circleMarker([plot.lat, plot.lon], { radius: 8, color: SELECTED_STYLE.color, weight: 3, fillColor: SELECTED_STYLE.fillColor, fillOpacity: SELECTED_STYLE.fillOpacity })
           .addTo(map)
           .bindPopup(renderPlotPopup(plot), popupOptions());
         if (!initialHash.view) map.setView([plot.lat, plot.lon], 19);
@@ -819,16 +772,6 @@ async function main() {
   map.on("moveend", writeUrl);
   writeUrl();
 
-  if (searchQs) {
-    try {
-      const found = await loadSearchHits(plots, indexByGid);
-      for (const i of found) hits.add(i);
-      layer.redraw();
-      if (found.size) setStatus(`${data.name}: на карте ${formatCount(plots.n)} участков, найдено поиском ${formatCount(found.size)}`);
-    } catch (err) {
-      setStatus(`Не удалось подсветить результаты поиска: ${err.message}`);
-    }
-  }
 }
 
 main();
