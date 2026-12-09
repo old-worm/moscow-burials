@@ -40,6 +40,7 @@ from src.parser import (
     build_urls,
     deduplicate_inscriptions,
     extract_geo_info,
+    format_age,
     format_display_inscription,
     normalize_name_case,
     parse_inscription_line,
@@ -213,6 +214,28 @@ class ParserEdgeCasesTest(unittest.TestCase):
             parse_inscription_line("ЩУКИНА ЛЮДМИЛА,16.03.1954").fio_norm,
             parse_inscription_line("Щукина Людмила,16.03.1954").fio_norm,
         )
+
+
+    def test_format_age(self) -> None:
+        """Возраст: точный при полных датах, диапазон при неполных, пусто при неразборчивых."""
+        cases = [
+            ("16.03.1954", "18.12.2015", "61 год"),
+            ("19.03.1809", "21.02.1852", "42 года"),
+            ("21.06.1894", "15.07.1939", "45 лет"),
+            ("год 1895", "год 1925", "≈ 29–30 лет"),
+            ("месяц 05,год 1900", "20.05.1950", "≈ 49–50 лет"),
+            ("день 21,год 1945", "год 1970", "≈ 24–25 лет"),
+            ("01.02.2000", "10.05.2000", "меньше года"),
+            ("год 2000", "год 2001", "≈ год"),
+            ("год 19**", "год 1970", ""),
+            ("год 1970", "год 1960", ""),
+            ("год 1800", "год 1990", ""),
+            ("31.02.1900", "год 1950", ""),
+            (None, "год 1900", ""),
+        ]
+        for birth, death, expected in cases:
+            with self.subTest(birth=birth, death=death):
+                self.assertEqual(format_age(birth, death), expected)
 
 
 class ImportMergeAndSearchTest(unittest.TestCase):
@@ -602,6 +625,7 @@ class ImportMergeAndSearchTest(unittest.TestCase):
                 srch["results"][0]["persons"][0]["dates_display"],
                 "16.03.1954 – 18.12.2015",
             )
+            self.assertEqual(srch["results"][0]["persons"][0]["age_display"], "61 год")
 
             with urllib.request.urlopen(f"{base}/api/export.csv?{q}") as resp_csv:
                 disposition = resp_csv.headers.get("Content-Disposition", "")

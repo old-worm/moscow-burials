@@ -21,6 +21,7 @@ from src.models import (
 from src.parser import (
     build_extra_map_urls,
     build_urls,
+    format_age,
     format_grave_type,
     normalize_text,
     split_display_inscription,
@@ -1369,6 +1370,7 @@ def search_plots(
                     matched_p2=pid in matched_p2_ids,
                     fio_display=fio_disp,
                     dates_display=dates_disp,
+                    age_display=format_age(pr["birth_date_raw"], pr["death_date_raw"]),
                 )
             )
 

@@ -1036,8 +1036,10 @@ function renderResults(data) {
 
         const fioCls = "person-fio" + (fioDisplay ? "" : " empty-fio") + (datesDisplay ? "" : " full-width");
         const fioHtml = `<span class="${fioCls}">${escapeHtml(fioText)}</span>`;
+        // Возраст показывается при наведении через CSS (::after из data-age) и не копируется.
+        const ageAttr = p.age_display ? ` data-age="${escapeHtml(p.age_display)}"` : "";
         const datesHtml = datesDisplay
-          ? ` <span class="person-dates">${escapeHtml(datesDisplay)}</span>`
+          ? ` <span class="person-dates"${ageAttr}>${escapeHtml(datesDisplay)}</span>`
           : "";
         const copyBtnHtml = `<button type="button" class="copy-icon-btn copy-person-btn" data-copy-text="${escapeHtml(personCopyLine)}" title="Скопировать ФИО и даты" aria-label="Скопировать ФИО и даты">${COPY_ICON_SVG}</button>`;
         return `<li class="${cls}">${fioHtml}${datesHtml}${copyBtnHtml}</li>`;

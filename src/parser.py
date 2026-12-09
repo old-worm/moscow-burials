@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import calendar
+import datetime
 import json
 import math
 import re
@@ -703,6 +705,108 @@ def build_urls(
     )
     google_url = f"https://www.google.com/maps?q={lat},{lon}&ll={lat},{lon}&z=18"
     return ya_url, google_url
+
+
+MAX_PLAUSIBLE_AGE = 125
+
+
+def _raw_date_bounds(raw_date: str | None) -> tuple[datetime.date, datetime.date] | None:
+    """Возвращает самый ранний и самый поздний возможный день для сырой даты из БД.
+
+    Поддерживаются 'ДД.ММ.ГГГГ', 'год ГГГГ', 'месяц ММ,год ГГГГ', 'день ДД,год ГГГГ'.
+    Без года или с неразборчивыми цифрами ('год 19**') возвращает None.
+
+    Args:
+        raw_date: Сырая строка даты (birth_date_raw или death_date_raw).
+
+    Returns:
+        Кортеж (первый возможный день, последний возможный день) или None.
+    """
+    if not raw_date:
+        return None
+    day: int | None = None
+    month: int | None = None
+    year: int | None = None
+    for tok in (t.strip() for t in raw_date.split(",")):
+        m = FULL_DATE_RE.match(tok)
+        if m:
+            day, month, year = int(tok[0:2]), int(tok[3:5]), int(m.group(1))
+            continue
+        m = re.match(r"^(год|месяц|день)\s*(\d+)$", tok)
+        if not m:
+            if tok:
+                return None
+            continue
+        value = int(m.group(2))
+        if m.group(1) == "год":
+            year = value if len(m.group(2)) == 4 else None
+        elif m.group(1) == "месяц":
+            month = value
+        else:
+            day = value
+    if year is None or (month is not None and not 1 <= month <= 12):
+        return None
+    try:
+        if month is None:
+            if day is not None:
+                # День без месяца даёт мало: считаем как известный только год
+                day = None
+            return datetime.date(year, 1, 1), datetime.date(year, 12, 31)
+        last_day = calendar.monthrange(year, month)[1]
+        if day is None:
+            return datetime.date(year, month, 1), datetime.date(year, month, last_day)
+        exact = datetime.date(year, month, day)
+    except ValueError:
+        return None
+    return exact, exact
+
+
+def _full_years(born: datetime.date, died: datetime.date) -> int:
+    """Число полных лет между двумя датами."""
+    return died.year - born.year - ((died.month, died.day) < (born.month, born.day))
+
+
+def _years_word(n: int) -> str:
+    """Слово «год/года/лет» для числа n."""
+    if n % 100 in (11, 12, 13, 14):
+        return "лет"
+    if n % 10 == 1:
+        return "год"
+    if n % 10 in (2, 3, 4):
+        return "года"
+    return "лет"
+
+
+def format_age(birth_raw: str | None, death_raw: str | None) -> str:
+    """Возраст по датам рождения и смерти: точный или приблизительный, если даты неполные.
+
+    Примеры:
+        '16.03.1954', '18.12.2015' -> '61 год'
+        'год 1895', 'год 1925' -> '≈ 29–30 лет'
+        'месяц 05,год 1900', '20.05.1950' -> '≈ 49–50 лет'
+        '01.02.2000', '10.05.2000' -> 'меньше года'
+
+    Args:
+        birth_raw: Сырая дата рождения из БД.
+        death_raw: Сырая дата смерти из БД.
+
+    Returns:
+        Строка возраста или пустая строка, если обеих дат нет или они противоречивы.
+    """
+    birth = _raw_date_bounds(birth_raw)
+    death = _raw_date_bounds(death_raw)
+    if birth is None or death is None:
+        return ""
+    age_min = _full_years(birth[1], death[0])
+    age_max = _full_years(birth[0], death[1])
+    if age_max < 0 or age_max > MAX_PLAUSIBLE_AGE:
+        return ""
+    age_min = max(age_min, 0)
+    if age_min == age_max:
+        return "меньше года" if age_max == 0 else f"{age_max} {_years_word(age_max)}"
+    if age_max == 1 and age_min == 0:
+        return "≈ год"
+    return f"≈ {age_min}–{age_max} {_years_word(age_max)}"
 
 
 def format_raw_date(raw_date: str | None) -> str:

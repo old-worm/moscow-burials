@@ -184,6 +184,7 @@ class PersonResult:
         matched_p2: Совпала ли запись с условиями фильтра ФИО2.
         fio_display: Очищенное ФИО для отображения (без токенов дат).
         dates_display: Отформатированная строка дат жизни для отображения.
+        age_display: Возраст ('61 год', '≈ 29–30 лет') или пустая строка, если обеих дат нет.
     """
 
     id: int
@@ -199,6 +200,7 @@ class PersonResult:
     matched_p2: bool = False
     fio_display: str = ""
     dates_display: str = ""
+    age_display: str = ""
 
 
 @dataclass

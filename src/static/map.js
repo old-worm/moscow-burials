@@ -484,7 +484,8 @@ function renderPlotPopup(plot) {
     // Пробел между ФИО и датами — обычный текст: при копировании выделения они не склеиваются.
     const fioCls = "plot-popup-fio" + (fio ? "" : " empty-fio") + (dates ? "" : " full-width");
     return `<li class="plot-popup-person"><span class="${fioCls}">${escapeHtml(fioText)}</span>` +
-      (dates ? ` <span class="plot-popup-dates">${escapeHtml(dates)}</span>` : "") +
+      // Возраст показывается при наведении через CSS (::after из data-age) и не копируется.
+      (dates ? ` <span class="plot-popup-dates"${p.age_display ? ` data-age="${escapeHtml(p.age_display)}"` : ""}>${escapeHtml(dates)}</span>` : "") +
       `<button type="button" class="copy-icon-btn copy-person-btn" data-copy-text="${escapeHtml(copyLine)}" title="Скопировать ФИО и даты" aria-label="Скопировать ФИО и даты">${COPY_ICON_SVG}</button></li>`;
   }).join("");
   const personsHtml = persons
