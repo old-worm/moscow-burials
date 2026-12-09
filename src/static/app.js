@@ -156,13 +156,13 @@ function updateModeToggleLabel(idx) {
   if (!btn) return;
   const val = getRadioValue(`mode${idx}`);
   if (val === "prefix_no_surname") {
-    btn.textContent = "Режим: Без фамилии ▾";
+    btn.textContent = "Без фамилии ▾";
     btn.classList.add("non-default");
   } else if (val === "substring") {
-    btn.textContent = "Режим: В середине слов ▾";
+    btn.textContent = "В середине слов ▾";
     btn.classList.add("non-default");
   } else {
-    btn.textContent = "Режим поиска ▾";
+    btn.textContent = "Обычный поиск ▾";
     btn.classList.remove("non-default");
   }
 }

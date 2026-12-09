@@ -127,7 +127,7 @@
                 <label class="field-label" for="fio1">Фамилия Имя Отчество (или часть надписи)</label>
                 <button type="button" class="icon-help-btn" data-help-target="helpBox1" title="Показать подсказку по полю ФИО">?</button>
               </div>
-              <button type="button" class="mode-toggle-btn" id="modeToggleBtn1">Режим поиска ▾</button>
+              <button type="button" class="mode-toggle-btn" id="modeToggleBtn1" title="Режим поиска: обычный, без фамилии или в середине слов">Обычный поиск ▾</button>
             </div>
             <input type="text" id="fio1" name="fio1" autofocus />
             <div id="helpBox1" class="collapsible-hint">
@@ -137,15 +137,15 @@
             <div id="modesBox1" class="modes-group">
               <label>
                 <input type="radio" name="mode1" value="prefix_default" checked />
-                <span>Обычный: фамилия, имя, отчество по порядку, от каждого слова достаточно начала</span>
+                <span>Обычный — фамилия, имя, отчество по началам слов</span>
               </label>
               <label>
                 <input type="radio" name="mode1" value="prefix_no_surname" />
-                <span>Без фамилии: ищутся только имя и (или) отчество, фамилия любая</span>
+                <span>Без фамилии — только имя и (или) отчество</span>
               </label>
               <label>
                 <input type="radio" name="mode1" value="substring" />
-                <span>В середине слов: найдутся и записи, где введённое — часть слова (например, двойной фамилии)</span>
+                <span>В середине слов — совпадение с любой частью слова</span>
               </label>
             </div>
           </div>
@@ -195,7 +195,7 @@
                 <label class="field-label" for="fio2">Фамилия Имя Отчество 2-го захороненного</label>
                 <button type="button" class="icon-help-btn" data-help-target="helpBox2" title="Показать подсказку по совместному поиску">?</button>
               </div>
-              <button type="button" class="mode-toggle-btn" id="modeToggleBtn2">Режим поиска ▾</button>
+              <button type="button" class="mode-toggle-btn" id="modeToggleBtn2" title="Режим поиска: обычный, без фамилии или в середине слов">Обычный поиск ▾</button>
             </div>
             <input type="text" id="fio2" name="fio2" />
             <div id="helpBox2" class="collapsible-hint">
@@ -205,15 +205,15 @@
             <div id="modesBox2" class="modes-group">
               <label>
                 <input type="radio" name="mode2" value="prefix_default" checked />
-                <span>Обычный: фамилия, имя, отчество по порядку, от каждого слова достаточно начала</span>
+                <span>Обычный — фамилия, имя, отчество по началам слов</span>
               </label>
               <label>
                 <input type="radio" name="mode2" value="prefix_no_surname" />
-                <span>Без фамилии: ищутся только имя и (или) отчество, фамилия любая</span>
+                <span>Без фамилии — только имя и (или) отчество</span>
               </label>
               <label>
                 <input type="radio" name="mode2" value="substring" />
-                <span>В середине слов: найдутся и записи, где введённое — часть слова (например, двойной фамилии)</span>
+                <span>В середине слов — совпадение с любой частью слова</span>
               </label>
             </div>
           </div>
@@ -401,7 +401,7 @@
         <div class="guide-section">
           <h3>Режимы поиска</h3>
           <ul>
-            <li>Кнопка <b>«Режим поиска ▾»</b> → режим без фамилии: <code>Зинаида Николаевна</code> с годом смерти <code>1939</code> найдёт актрису Зинаиду Райх, хотя фамилия не введена. Пригодится, если фамилия неизвестна или менялась.</li>
+            <li>Кнопка режима над полем ФИО (<b>«Обычный поиск ▾»</b>) → «Без фамилии»: <code>Зинаида Николаевна</code> с годом смерти <code>1939</code> найдёт актрису Зинаиду Райх, хотя фамилия не введена. Пригодится, если фамилия неизвестна или менялась.</li>
             <li>Режим «в середине слов» находит и записи, где введённое — часть слова: <code>хольд Всев</code> найдёт Мейерхольда, а также двойную фамилию «Воробьева-Мейерхольд».</li>
           </ul>
         </div>
