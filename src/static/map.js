@@ -241,57 +241,151 @@ function plotBounds(plots, i) {
 
 // ---------------------------------------------------------------------------
 // Слой участков: каждый тайл — canvas, на нём рисуются участки, пересекающие тайл.
+// Тайлы рисуются асинхронно, порциями между кадрами: на мелких зумах в тайл попадают
+// десятки тысяч участков, и синхронная отрисовка замораживала страницу на десятки секунд.
+
+const SMALL_PLOT_PX = 3; // участок мельче (по большей стороне, CSS px) — закрашенный прямоугольник без контура
+const DASH_MIN_PX = 12; // у участков мельче пунктир не различим — рисуется сплошная линия
+const SMALL_PLOT_ALPHA = 0.85; // непрозрачность мелких участков: близко к виду плотно стоящих контуров
+const RENDER_SLICE_MS = 12; // сколько рисовать тайлы подряд, прежде чем отдать управление браузеру
+
+function packedColor(hex, alpha) {
+  const r = parseInt(hex.slice(1, 3), 16), g = parseInt(hex.slice(3, 5), 16), b = parseInt(hex.slice(5, 7), 16);
+  const a = Math.round(alpha * 255);
+  // ImageData — RGBA по байтам; Uint32Array на little-endian читает их в обратном порядке
+  return ((a << 24) | (b << 16) | (g << 8) | r) >>> 0;
+}
+
+const SMALL_COLORS = {
+  [KIND_REGULAR]: packedColor(STYLES[KIND_REGULAR].stroke, SMALL_PLOT_ALPHA),
+  [KIND_NO_TOMBSTONE]: packedColor(STYLES[KIND_NO_TOMBSTONE].stroke, SMALL_PLOT_ALPHA),
+  [KIND_COLUMBARIUM]: packedColor(STYLES[KIND_COLUMBARIUM].stroke, SMALL_PLOT_ALPHA),
+};
+const KIND_ORDER = [KIND_NO_TOMBSTONE, KIND_REGULAR, KIND_COLUMBARIUM]; // позже — поверх
 
 const PlotLayer = L.GridLayer.extend({
   initialize(plots, search, options) {
     L.GridLayer.prototype.initialize.call(this, options);
     this._plots = plots;
     this._search = search;
+    this._queue = [];
+    this._channel = new MessageChannel();
+    this._channel.port1.onmessage = () => this._renderQueued();
+    this._scheduled = false;
   },
 
-  createTile(coords) {
+  // Два параметра: Leaflet считает тайл асинхронным и ждёт вызова done.
+  createTile(coords, done) {
     const tile = L.DomUtil.create("canvas", "leaflet-tile");
     const size = this.getTileSize();
     const ratio = window.devicePixelRatio || 1;
     tile.width = size.x * ratio;
     tile.height = size.y * ratio;
-    if (coords.z < PLOTS_MIN_ZOOM) return tile;
+    if (coords.z < PLOTS_MIN_ZOOM) {
+      setTimeout(() => done(null, tile), 0);
+      return tile;
+    }
+    this._queue.push({ tile, coords, done, ratio });
+    if (!this._scheduled) {
+      this._scheduled = true;
+      this._channel.port2.postMessage(null);
+    }
+    return tile;
+  },
 
-    const ctx = tile.getContext("2d");
-    ctx.scale(ratio, ratio);
+  _renderQueued() {
+    this._scheduled = false;
+    const t0 = performance.now();
+    while (this._queue.length) {
+      const job = this._queue.shift();
+      // Тайл уже убран с карты (карту сдвинули или сменили зум) — рисовать незачем.
+      if (job.tile.isConnected) this._drawTile(job.tile, job.coords, job.ratio);
+      job.done(null, job.tile);
+      if (performance.now() - t0 > RENDER_SLICE_MS) break;
+    }
+    if (this._benchHook) this._benchHook(performance.now() - t0);
+    if (this._queue.length) {
+      this._scheduled = true;
+      // setTimeout, а не postMessage: даёт браузеру отрисовать кадр между порциями
+      setTimeout(() => this._renderQueued(), 0);
+    }
+  },
+
+  _drawTile(tile, coords, ratio) {
+    const size = this.getTileSize();
     const scale = size.x * 2 ** coords.z;
     const ox = coords.x * size.x;
     const oy = coords.y * size.y;
     const ids = this._search(ox / scale, oy / scale, (ox + size.x) / scale, (oy + size.y) / scale);
-    if (!ids.length) return tile;
+    if (!ids.length) return;
 
+    const ctx = tile.getContext("2d");
     const plots = this._plots;
-    const groups = { [KIND_REGULAR]: [], [KIND_NO_TOMBSTONE]: [], [KIND_COLUMBARIUM]: [] };
+    const smallMax = SMALL_PLOT_PX / scale;
+    const dashMin = DASH_MIN_PX / scale;
+    const small = { [KIND_REGULAR]: [], [KIND_NO_TOMBSTONE]: [], [KIND_COLUMBARIUM]: [] };
+    const solid = { [KIND_REGULAR]: [], [KIND_NO_TOMBSTONE]: [], [KIND_COLUMBARIUM]: [] };
+    const dashed = { [KIND_REGULAR]: [], [KIND_NO_TOMBSTONE]: [], [KIND_COLUMBARIUM]: [] };
+    let smallCount = 0;
     for (const i of ids) {
-      groups[plots.kind[i]].push(i);
-    }
-    const lineWidth = coords.z <= 16 ? 0.5 : 1;
-    for (const style of [KIND_NO_TOMBSTONE, KIND_REGULAR, KIND_COLUMBARIUM]) {
-      const list = groups[style];
-      if (!list.length) continue;
-      const st = STYLES[style];
-      ctx.beginPath();
-      for (const i of list) {
-        const s = plots.start[i], e = plots.start[i + 1];
-        ctx.moveTo(plots.xs[s] * scale - ox, plots.ys[s] * scale - oy);
-        for (let v = s + 1; v < e; v++) {
-          ctx.lineTo(plots.xs[v] * scale - ox, plots.ys[v] * scale - oy);
-        }
-        ctx.closePath();
+      const k = plots.kind[i];
+      const extent = Math.max(plots.maxX[i] - plots.minX[i], plots.maxY[i] - plots.minY[i]);
+      if (extent < smallMax) {
+        small[k].push(i);
+        smallCount++;
+      } else if (STYLES[k].dash && extent >= dashMin) {
+        dashed[k].push(i);
+      } else {
+        solid[k].push(i);
       }
-      ctx.fillStyle = st.fill;
-      ctx.fill();
-      ctx.strokeStyle = st.stroke;
-      ctx.lineWidth = lineWidth;
-      ctx.setLineDash(st.dash || []);
-      ctx.stroke();
     }
 
+    // Мелкие участки — прямоугольник своего bbox прямо в пикселях тайла (не меньше пикселя).
+    if (smallCount) {
+      const w = tile.width, h = tile.height;
+      const image = ctx.createImageData(w, h);
+      const pixels = new Uint32Array(image.data.buffer);
+      const k = scale * ratio;
+      const kx = ox * ratio, ky = oy * ratio;
+      for (const kind of KIND_ORDER) {
+        const color = SMALL_COLORS[kind];
+        for (const i of small[kind]) {
+          // Округление, а не floor: зазор между соседями шире полупикселя остаётся виден.
+          const ax = Math.round(plots.minX[i] * k - kx), bx = Math.round(plots.maxX[i] * k - kx);
+          const ay = Math.round(plots.minY[i] * k - ky), by = Math.round(plots.maxY[i] * k - ky);
+          const x0 = Math.max(0, ax), x1 = Math.min(w - 1, bx > ax ? bx - 1 : ax);
+          const y0 = Math.max(0, ay), y1 = Math.min(h - 1, by > ay ? by - 1 : ay);
+          for (let y = y0; y <= y1; y++) {
+            pixels.fill(color, y * w + x0, y * w + x1 + 1);
+          }
+        }
+      }
+      ctx.putImageData(image, 0, 0);
+    }
+
+    ctx.scale(ratio, ratio);
+    const lineWidth = coords.z <= 16 ? 0.5 : 1;
+    ctx.lineWidth = lineWidth;
+    for (const kind of KIND_ORDER) {
+      const st = STYLES[kind];
+      for (const [list, dash] of [[solid[kind], null], [dashed[kind], st.dash]]) {
+        if (!list.length) continue;
+        ctx.beginPath();
+        for (const i of list) {
+          const s = plots.start[i], e = plots.start[i + 1];
+          ctx.moveTo(plots.xs[s] * scale - ox, plots.ys[s] * scale - oy);
+          for (let v = s + 1; v < e; v++) {
+            ctx.lineTo(plots.xs[v] * scale - ox, plots.ys[v] * scale - oy);
+          }
+          ctx.closePath();
+        }
+        ctx.fillStyle = st.fill;
+        ctx.fill();
+        ctx.strokeStyle = st.stroke;
+        ctx.setLineDash(dash || []);
+        ctx.stroke();
+      }
+    }
 
     if (coords.z >= NUMBER_LABEL_ZOOM) {
       ctx.setLineDash([]);
@@ -312,7 +406,6 @@ const PlotLayer = L.GridLayer.extend({
         ctx.fillText(label, x, y);
       }
     }
-    return tile;
   },
 });
 
