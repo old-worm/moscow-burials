@@ -383,11 +383,13 @@ def _generate_macos_icns(
     return None
 
 
-def _patch_and_sign_macos_app(app_bundle: Path) -> None:
+def _patch_and_sign_macos_app(app_bundle: Path, version: str) -> None:
     """Обновляет Info.plist в собранном .app бандле и переподписывает его ad-hoc подписью.
 
     Args:
         app_bundle: Путь к собранному бандлу dist/<name>.app.
+        version: Версия проекта для CFBundleShortVersionString и CFBundleVersion
+            (без неё PyInstaller пишет «0.0.0»).
     """
     info_plist = app_bundle / "Contents" / "Info.plist"
     if not info_plist.is_file():
@@ -401,6 +403,8 @@ def _patch_and_sign_macos_app(app_bundle: Path) -> None:
     plist_data["CFBundleDisplayName"] = MACOS_DISPLAY_NAME
     plist_data["CFBundleName"] = MACOS_DISPLAY_NAME
     plist_data["NSHighResolutionCapable"] = True
+    plist_data["CFBundleShortVersionString"] = version
+    plist_data["CFBundleVersion"] = version
 
     with info_plist.open("wb") as fp:
         plistlib.dump(plist_data, fp)
@@ -715,11 +719,29 @@ def _make_release_dmg(
     return dmg_path
 
 
+def _project_version(project_root: Path) -> str:
+    """Читает версию проекта текстом из src/__init__.py (__version__), без импорта пакета.
+
+    Args:
+        project_root: Корень проекта (там src/__init__.py с версией).
+
+    Returns:
+        Строка версии, например «0.2.1».
+
+    Raises:
+        ValueError: В src/__init__.py нет строки __version__.
+    """
+    text = (project_root / "src" / "__init__.py").read_text(encoding="utf-8")
+    match = re.search(r'^__version__\s*=\s*"([^"]+)"', text, re.M)
+    if not match:
+        raise ValueError("В src/__init__.py не найдена версия проекта (__version__)")
+    return match.group(1)
+
+
 def _release_stem(project_root: Path, name: str, os_tag: str, arch_tag: str) -> str:
     """Собирает имя релизного файла (без расширения) по обычаю «имя-версия-ОС-архитектура».
 
     Только ASCII: GitHub Releases заменяет пробелы и не-ASCII символы точками.
-    Версия читается текстом из src/__init__.py (__version__), без импорта пакета.
 
     Args:
         project_root: Корень проекта (там src/__init__.py с версией).
@@ -729,15 +751,8 @@ def _release_stem(project_root: Path, name: str, os_tag: str, arch_tag: str) -> 
 
     Returns:
         Имя без расширения, например «moscow-burials-0.1.0-windows-x64».
-
-    Raises:
-        ValueError: В src/__init__.py нет строки __version__.
     """
-    text = (project_root / "src" / "__init__.py").read_text(encoding="utf-8")
-    match = re.search(r'^__version__\s*=\s*"([^"]+)"', text, re.M)
-    if not match:
-        raise ValueError("В src/__init__.py не найдена версия проекта (__version__)")
-    return f"{name}-{match.group(1)}-{os_tag}-{arch_tag}"
+    return f"{name}-{_project_version(project_root)}-{os_tag}-{arch_tag}"
 
 
 def _make_release_zip(target: Path, archive_stem: str) -> Path:
@@ -964,7 +979,7 @@ def main(argv: list[str] | None = None) -> int:
                 raw_app_bundle.rename(target_app_bundle)
             if dist_dir.is_dir():
                 shutil.rmtree(dist_dir)
-            _patch_and_sign_macos_app(target_app_bundle)
+            _patch_and_sign_macos_app(target_app_bundle, _project_version(project_root))
             problems = _verify_macos_bundle(target_app_bundle, args.target_arch)
             if problems:
                 for problem in problems:
