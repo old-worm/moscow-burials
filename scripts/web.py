@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -142,6 +143,40 @@ def _is_our_server_running(host: str, port: int) -> bool:
         return False
 
 
+def _should_detach_server(detached_flag: bool) -> bool:
+    """Решает, нужно ли запустить сервер отдельным фоновым процессом.
+
+    Собранное macOS-приложение не имеет цикла событий Cocoa. Пока его процесс жив,
+    повторный запуск из Finder шлёт ему событие «открыться снова», ответить на которое
+    некому, и macOS показывает «Программа больше не открыта». Поэтому процесс,
+    запущенный LaunchServices, только запускает сервер отдельным процессом и сразу
+    завершается: следующий запуск снова проходит через main() и открывает браузер.
+
+    Args:
+        detached_flag: Значение скрытого флага --detached (процесс уже фоновый).
+
+    Returns:
+        True для собранного macOS-приложения, ещё не перезапущенного в фоне.
+    """
+    return sys.platform == "darwin" and bool(getattr(sys, "frozen", False)) and not detached_flag
+
+
+def _spawn_detached_server(argv: list[str]) -> None:
+    """Запускает этот же исполняемый файл с флагом --detached в отдельной сессии.
+
+    Args:
+        argv: Аргументы командной строки текущего процесса (без имени программы).
+    """
+    subprocess.Popen(
+        [sys.executable, *argv, "--detached"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     """Создаёт парсер аргументов командной строки для локального веб-сервера.
 
@@ -181,6 +216,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Собрать диагностический ZIP-архив с логами и открыть папку с ним",
     )
+    parser.add_argument(
+        "--detached",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
     return parser
 
 
@@ -215,6 +255,17 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
+        if _should_detach_server(args.detached):
+            if args.port != 0 and _is_our_server_running(args.host, args.port):
+                existing_url = f"http://{args.host}:{args.port}/"
+                logger.info("Сервер уже запущен: %s", existing_url)
+                if not args.no_browser:
+                    webbrowser.open(existing_url)
+                return 0
+            logger.info("Запуск сервера отдельным фоновым процессом.")
+            _spawn_detached_server(sys.argv[1:] if argv is None else list(argv))
+            return 0
+
         ensure_db_initialized(db_path)
 
         try:
