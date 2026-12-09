@@ -986,7 +986,7 @@ function renderResults(data) {
     nextBtn.disabled = true;
     exportBtn.disabled = true;
     statusBarBottom.style.display = "none";
-    tbody.innerHTML = `<tr><td colspan="3" class="empty-state not-found">Участков по заданным условиям не найдено.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="3" class="empty-state not-found">Участков по заданным условиям не найдено. Попробуйте сократить слова до начала, убрать отчество или даты: в реестре встречаются опечатки и сокращения.</td></tr>`;
     return;
   }
 
@@ -1378,21 +1378,24 @@ document.querySelectorAll(".example-chip").forEach(btn => {
     updateModeToggleLabel(2);
     const ex = btn.getAttribute("data-example");
     if (ex === "endings") {
-      document.getElementById("fio1").value = "Красновский";
+      document.getElementById("fio1").value = "Есенин";
     } else if (ex === "quoted") {
-      document.getElementById("fio1").value = '"Красновский"';
+      document.getElementById("fio1").value = '"Есенин"';
     } else if (ex === "patronymic-only") {
-      document.getElementById("fio1").value = "Красновский Александрович";
+      document.getElementById("fio1").value = "Есенин Сергеевич";
     } else if (ex === "initials-dot") {
-      document.getElementById("fio1").value = "Красновская Е. Г.";
-    } else if (ex === "tilde-dollar") {
-      document.getElementById("fio1").value = "Иван~$";
+      document.getElementById("fio1").value = "Райх А. И.";
+    } else if (ex === "dollar") {
+      document.getElementById("fio1").value = "Гоголь$ Николай";
+    } else if (ex === "tilde") {
+      document.getElementById("fio1").value = "Васнецов Апол~инарий";
+    } else if (ex === "no-surname") {
+      document.getElementById("fio1").value = "Зинаида Николаевна";
+      document.getElementById("death1_exact").value = "1939";
       setRadioValue("mode1", "prefix_no_surname");
-    } else if (ex === "tilde-mid") {
-      document.getElementById("fio1").value = "Куз~миченков";
     } else if (ex === "co-burial") {
-      document.getElementById("fio1").value = "Введенский Михаил";
-      document.getElementById("fio2").value = "Введенский Евгений";
+      document.getElementById("fio1").value = "Мейерхольд Всеволод";
+      document.getElementById("fio2").value = "Райх Зинаида";
     }
     const fromGuide = Boolean(btn.closest(".guide-examples"));
     runSearch(0).then(() => {

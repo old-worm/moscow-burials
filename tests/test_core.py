@@ -308,8 +308,8 @@ class ImportMergeAndSearchTest(unittest.TestCase):
         stats = import_file(self.csv_path, self.db_path)
         self.assertEqual(stats.total_plots_in_db, 10)
 
-    def test_epoisk_rules_endings_quotes_initials_and_operators(self) -> None:
-        """Полная проверка правил поиска epoisk.ru/burmsk/."""
+    def test_fio_syntax_endings_quotes_initials_and_operators(self) -> None:
+        """Полная проверка синтаксиса запроса ФИО."""
         # 1. По запросу 'Красновский' находятся и 'Красновский', и 'Красновская'
         r_all_kras = search_plots(
             self.db_path, SearchQuery(person1=PersonFilter(fio="Красновский"))
