@@ -6,9 +6,10 @@ import argparse
 from dataclasses import asdict
 import json
 import logging
+from pathlib import Path
 import sys
 
-from src.db import DEFAULT_DB_PATH, clear_db, migrate_legacy_db_file
+from src.db import DEFAULT_DB_PATH, clear_db, ensure_db_initialized, migrate_legacy_db_file
 from src.importer import import_file
 from src.models import PersonFilter, SearchQuery
 from src.parser import format_display_inscription
@@ -73,6 +74,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Режим поиска ФИО1 (по умолчанию: prefix_default)",
     )
     srch_parser.add_argument(
+        "--names",
+        choices=("exact", "church", "all"),
+        default="church",
+        help="Формы имени и отчества ФИО1: exact — как написано; church — церковные и "
+        "гражданские формы (Иоанн = Иван); all — ещё и Георгий = Егор = Юрий "
+        "(по умолчанию: church)",
+    )
+    srch_parser.add_argument(
         "--birth-exact",
         default=None,
         help="Точный год ('1954') или дата рождения ('16.03.1954') для ФИО1",
@@ -118,6 +127,12 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("prefix_default", "prefix_no_surname", "substring"),
         default="prefix_default",
         help="Режим поиска ФИО2 (по умолчанию: prefix_default)",
+    )
+    srch_parser.add_argument(
+        "--names2",
+        choices=("exact", "church", "all"),
+        default="church",
+        help="Формы имени и отчества ФИО2 (как --names)",
     )
     srch_parser.add_argument(
         "--birth2-exact",
@@ -293,6 +308,7 @@ def _run_search(args: argparse.Namespace) -> int:
     p1 = PersonFilter(
         fio=fio1,
         search_mode=args.mode,
+        name_variants=args.names,
         birth_exact=args.birth_exact,
         birth_from=args.birth_from,
         birth_to=args.birth_to,
@@ -303,6 +319,7 @@ def _run_search(args: argparse.Namespace) -> int:
     p2 = PersonFilter(
         fio=(args.fio2 or "").strip(),
         search_mode=args.mode2,
+        name_variants=args.names2,
         birth_exact=args.birth2_exact,
         birth_from=args.birth2_from,
         birth_to=args.birth2_to,
@@ -322,6 +339,9 @@ def _run_search(args: argparse.Namespace) -> int:
         offset=args.offset,
     )
 
+    # База старой версии переводится на новый индекс так же, как при запуске веб-интерфейса
+    if Path(args.db).is_file():
+        ensure_db_initialized(args.db)
     try:
         resp = search_plots(db_path=args.db, query=query)
     except ValueError as exc:

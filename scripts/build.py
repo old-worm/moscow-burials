@@ -845,7 +845,8 @@ def _build_parser() -> argparse.ArgumentParser:
         default=MACOS_DEFAULT_TARGET_ARCH,
         help="Только macOS: целевая архитектура .app (по умолчанию: "
         f"{MACOS_DEFAULT_TARGET_ARCH}). Интерпретатор, которым запущена сборка, "
-        "должен содержать эту архитектуру (universal2 — только с Python от python.org)",
+        "должен содержать эту архитектуру (universal2 — Python от python.org или склеенный "
+        "scripts/make_universal_python, см. README)",
     )
     return parser
 

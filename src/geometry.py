@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any, List, Tuple
 
 from src.parser import _parse_geo_obj, _polygon_ring_area_m2
@@ -38,6 +39,8 @@ def _clean_ring(raw: Any) -> Ring | None:
         for pt in raw:
             ring.append((float(pt[0]), float(pt[1])))
     except (ValueError, TypeError, IndexError):
+        return None
+    if not all(math.isfinite(c) for pt in ring for c in pt):
         return None
     if len(ring) > 1 and ring[0] == ring[-1]:
         ring.pop()

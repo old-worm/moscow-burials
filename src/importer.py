@@ -12,6 +12,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -35,8 +36,12 @@ from src.geometry import encode_ring, extract_outer_ring
 from src.models import ImportStats, PlotRecord
 from src.parser import (
     deduplicate_inscriptions,
+    clean_inscription_line,
+    clean_text,
+    _parse_geo_obj,
     extract_geo_info,
-    normalize_name_case,
+    inscription_compare_key,
+    normalize_text,
     parse_grave_type,
     parse_has_tombstone,
     parse_inscription_line,
@@ -613,27 +618,31 @@ def _build_plot_record(
         return None
 
     place_raw = fields.get("PlaceNumber")
-    place_number = str(place_raw).strip() if place_raw is not None else ""
+    place_number = clean_text(str(place_raw)) if place_raw is not None else ""
     place_number = place_number or None
 
     cemetery_raw = fields.get("Cemetery")
     cemetery_name = (
-        str(cemetery_raw).strip() if cemetery_raw is not None else ""
+        clean_text(str(cemetery_raw)) if cemetery_raw is not None else ""
     ) or "Неизвестное"
 
-    grave_type = parse_grave_type(fields.get("GraveType"))
+    raw_gtype = fields.get("GraveType")
+    grave_type = parse_grave_type(clean_text(raw_gtype) if isinstance(raw_gtype, str) else raw_gtype)
     if inscriptions is None:
         raw_insc = fields.get("Inscription")
         inscriptions = (
             split_inscription_cell(str(raw_insc)) if raw_insc is not None else []
         )
 
-    has_tombstone = parse_has_tombstone(fields.get("HasTombstone"), bool(inscriptions))
-    cemetery_code, plot_section = parse_place_number(place_number)
-    lon, lat, area = extract_geo_info(
-        fields.get("geoData"), fields.get("geodata_center")
+    raw_tomb = fields.get("HasTombstone")
+    has_tombstone = parse_has_tombstone(
+        clean_text(raw_tomb) if isinstance(raw_tomb, str) else raw_tomb, bool(inscriptions)
     )
-    outer_ring = extract_outer_ring(fields.get("geoData"))
+    cemetery_code, plot_section = parse_place_number(place_number)
+    geo_data = _geo_in_range(fields.get("geoData"))
+    geo_center = _geo_in_range(fields.get("geodata_center"))
+    lon, lat, area = extract_geo_info(geo_data, geo_center)
+    outer_ring = extract_outer_ring(geo_data)
 
     return PlotRecord(
         global_id=global_id,
@@ -1283,6 +1292,220 @@ def iter_csv_plots(
         ) from exc
 
 
+def _geo_in_range(raw: Any) -> Any:
+    """Геометрия, если все её координаты — конечные числа в пределах lon ±180, lat ±90.
+
+    `nan`, `inf`, `1e308` и подобные значения (повреждённый файл) означают «геометрии
+    нет»: иначе в базу попали бы lon = inf, а кодирование контура упало бы.
+
+    Args:
+        raw: Поле geoData или geodata_center (словарь или строка).
+
+    Returns:
+        Разобранный словарь геометрии, исходное значение, если его не разобрать, или None.
+    """
+    obj = _parse_geo_obj(raw)
+    if obj is None:
+        return raw
+    return obj if _coords_in_range(obj.get("coordinates")) else None
+
+
+def _coords_in_range(coords: Any) -> bool:
+    """Все пары [lon, lat] во вложенных списках — конечные и в допустимых пределах."""
+    if not isinstance(coords, list) or not coords:
+        return True
+    if not isinstance(coords[0], list):
+        if len(coords) < 2:
+            return True
+        try:
+            lon, lat = float(coords[0]), float(coords[1])
+        except OverflowError:
+            # Целое из сотен цифр: в float не помещается — координатой не является
+            return False
+        except (TypeError, ValueError):
+            # Нечисловые значения отбрасываются дальше, при разборе геометрии
+            return True
+        return (
+            math.isfinite(lon) and math.isfinite(lat) and abs(lon) <= 180 and abs(lat) <= 90
+        )
+    return all(_coords_in_range(c) for c in coords)
+
+
+def _split_closed_rings(points: list[list[float]]) -> list[list[list[float]]]:
+    """Делит последовательность вершин на кольца по точке замыкания.
+
+    Кольцо заканчивается, когда вершина повторяет его первую вершину. Задвоенные подряд
+    вершины внутри кольца (`A, A, B, …`) считаются одной. Вершина, повторяющая
+    замыкающую вершину предыдущего кольца, начинает следующее (части могут касаться
+    в этой точке: `A, B, C, A, A, D, E, A`); если же такое кольцо замыкается на своей
+    второй вершине, это была задвоенная замыкающая (`…, D, A, A, F, G, H, F`), и она
+    отбрасывается. Кольцо меньше чем из трёх разных вершин (`A, B, A`) отбрасывается.
+    Хвост без замыкающей вершины становится последним кольцом, если в нём не меньше
+    трёх разных вершин.
+
+    Args:
+        points: Вершины [lon, lat] подряд, как их перечисляет плоский XML.
+
+    Returns:
+        Список колец; каждое кольцо — список вершин [lon, lat].
+    """
+    rings: list[list[list[float]]] = []
+    current: list[list[float]] = []
+    previous: list[float] | None = None
+    starts_with_previous = False
+
+    def close(ring: list[list[float]]) -> None:
+        if len({tuple(v) for v in ring}) >= 3:
+            rings.append(ring)
+
+    for pt in points:
+        if current and pt == current[-1]:
+            # Задвоенная вершина внутри кольца
+            continue
+        if not current:
+            starts_with_previous = pt == previous
+        current.append(pt)
+        previous = pt
+        if len(current) >= 3 and pt == current[0]:
+            close(current)
+            current = []
+        elif starts_with_previous and len(current) >= 4 and pt == current[1]:
+            # Кольцо началось с задвоенной замыкающей вершины предыдущего
+            close(current[1:])
+            current = []
+    close(current)
+    return rings
+
+
+# Точка не дальше этого расстояния от ребра кольца (в градусах, ~0,1 мм) лежит на
+# границе: координаты выгрузки округлены до 1e-9°, точка стыка на ребре с них сходит
+POINT_ON_EDGE_TOLERANCE = 1e-9
+
+
+def _point_position(pt: list[float], ring: list[list[float]]) -> int:
+    """Положение точки относительно кольца: 1 — внутри, 0 — на границе, -1 — снаружи.
+
+    Лучевой алгоритм на плоскости lon/lat; точка на ребре или в вершине — граница.
+    """
+    x, y = pt[0], pt[1]
+    inside = False
+    j = len(ring) - 1
+    for i in range(len(ring)):
+        xi, yi = ring[i][0], ring[i][1]
+        xj, yj = ring[j][0], ring[j][1]
+        cross = (xj - xi) * (y - yi) - (yj - yi) * (x - xi)
+        # |cross| = длина ребра * расстояние до прямой; длина не больше |dx| + |dy|,
+        # поэтому допуск по расстоянию — от 1 до √2 POINT_ON_EDGE_TOLERANCE
+        eps = POINT_ON_EDGE_TOLERANCE
+        if (
+            abs(cross) <= eps * (abs(xj - xi) + abs(yj - yi))
+            and min(xi, xj) - eps <= x <= max(xi, xj) + eps
+            and min(yi, yj) - eps <= y <= max(yi, yj) + eps
+        ):
+            return 0
+        if (yi > y) != (yj > y) and x < (xj - xi) * (y - yi) / (yj - yi) + xi:
+            inside = not inside
+        j = i
+    return 1 if inside else -1
+
+
+def _is_hole_of(ring: list[list[float]], polygon: list[list[list[float]]]) -> bool:
+    """Кольцо — дыра полигона: ни одной вершины и середины ребра снаружи внешнего
+    кольца, хотя бы одна такая точка внутри, и кольцо не лежит внутри уже известной
+    дыры (там оно — отдельный остров).
+
+    Соседние, совпадающие и пересекающиеся части MultiPolygon дырами не считаются.
+    Проверка идёт по вершинам и серединам рёбер: пересечение, при котором все эти
+    точки внутри, не распознаётся.
+    """
+    points = _ring_sample_points(ring)
+    if not _points_within(points, polygon[0]):
+        return False
+    return not any(_points_within(points, hole) for hole in polygon[1:])
+
+
+def _ring_sample_points(ring: list[list[float]]) -> list[list[float]]:
+    """Вершины кольца и середины его рёбер (включая замыкающее)."""
+    points = list(ring)
+    for i in range(len(ring)):
+        a, b = ring[i - 1], ring[i]
+        points.append([(a[0] + b[0]) / 2, (a[1] + b[1]) / 2])
+    return points
+
+
+def _points_within(points: list[list[float]], ring: list[list[float]]) -> bool:
+    """Ни одна точка не снаружи кольца и хотя бы одна строго внутри."""
+    positions = [_point_position(pt, ring) for pt in points]
+    return -1 not in positions and 1 in positions
+
+
+def _group_rings_into_polygons(
+    rings: list[list[list[float]]],
+) -> list[list[list[list[float]]]]:
+    """Собирает кольца MultiPolygon в полигоны: кольцо внутри внешнего — его дыра.
+
+    Args:
+        rings: Кольца в порядке выгрузки (внешнее кольцо полигона идёт раньше его дыр).
+
+    Returns:
+        Координаты MultiPolygon: список полигонов, каждый — [внешнее кольцо, дыры...].
+    """
+    polygons: list[list[list[list[float]]]] = []
+    for ring in rings:
+        owner = next((poly for poly in polygons if ring and _is_hole_of(ring, poly)), None)
+        if owner is not None:
+            owner.append(ring)
+        else:
+            polygons.append([ring])
+    return polygons
+
+
+def _xml_geo_to_obj(elem: ET.Element) -> dict[str, Any] | None:
+    """Собирает словарь GeoJSON из XML-элемента geoData / geodata_center.
+
+    XML-выгрузка data.mos.ru пишет координаты плоским списком элементов
+    <coordinates> (lon, lat, lon, lat, …) без вложенности колец, а тип — в <type>.
+    Вложенные <coordinates> тоже поддерживаются: берутся все листовые значения
+    по порядку. Кольца восстанавливаются по точке замыкания; в MultiPolygon кольцо,
+    лежащее внутри внешнего кольца уже собранного полигона, — его дыра, остальные
+    кольца — отдельные полигоны.
+
+    Args:
+        elem: Элемент geoData или geodata_center.
+
+    Returns:
+        Словарь {'type', 'coordinates'} или None, если геометрии нет или она некорректна.
+    """
+    gtype = ""
+    values: list[float] = []
+    try:
+        for node in elem.iter():
+            tag = _strip_xml_ns(node.tag)
+            if tag == "type" and node.text:
+                gtype = node.text.strip()
+            elif tag == "coordinates" and len(node) == 0 and node.text and node.text.strip():
+                values.append(float(node.text.strip()))
+    except ValueError:
+        return None
+    if not all(math.isfinite(v) for v in values):
+        # «nan», «inf», «1e999» float() принимает, но координатами они не являются
+        return None
+    if len(values) < 2 or len(values) % 2:
+        return None
+    points = [[values[i], values[i + 1]] for i in range(0, len(values), 2)]
+
+    if gtype == "Point":
+        return {"type": "Point", "coordinates": points[0]}
+    if gtype == "Polygon":
+        return {"type": "Polygon", "coordinates": _split_closed_rings(points)}
+    if gtype == "MultiPolygon":
+        return {
+            "type": "MultiPolygon",
+            "coordinates": _group_rings_into_polygons(_split_closed_rings(points)),
+        }
+    return None
+
+
 def iter_xml_plots(
     file_path: str | Path,
     display_name: str | None = None,
@@ -1318,7 +1541,7 @@ def iter_xml_plots(
                         )
                     continue
 
-                field_map: dict[str, str] = {}
+                field_map: dict[str, Any] = {}
                 inscriptions: list[str] = []
 
                 for ch in elem:
@@ -1337,6 +1560,8 @@ def iter_xml_plots(
                                 inscriptions.extend(split_inscription_cell(item))
                         elif ch.text and ch.text.strip():
                             inscriptions.extend(split_inscription_cell(ch.text))
+                    elif ctag in ("geoData", "geodata_center") and len(ch):
+                        field_map[ctag] = _xml_geo_to_obj(ch)
                     else:
                         field_map[ctag] = (ch.text or "").strip()
 
@@ -1439,6 +1664,12 @@ def _ensure_cemetery(
     return cid
 
 
+def _parsed_fio(raw_line: str) -> tuple[str, str | None, str | None, str | None]:
+    """Поисковые поля ФИО строки надписи так, как их записал бы текущий разбор."""
+    parsed = parse_inscription_line(raw_line)
+    return parsed.fio_norm, parsed.surname, parsed.firstname, parsed.patronymic
+
+
 def _person_tuple(global_id: int, raw_line: str) -> tuple[Any, ...]:
     """Разбирает строку надписи и возвращает кортеж для вставки в таблицу persons.
 
@@ -1467,7 +1698,7 @@ def _person_tuple(global_id: int, raw_line: str) -> tuple[Any, ...]:
 
 
 def _norm_inscription_list(lines: list[str]) -> list[str]:
-    """Нормализует список строк надписей (нижний регистр, ё -> е) для сравнения без учёта регистра.
+    """Нормализует список строк надписей для сравнения (см. inscription_compare_key).
 
     Args:
         lines: Список строк надписей.
@@ -1475,7 +1706,7 @@ def _norm_inscription_list(lines: list[str]) -> list[str]:
     Returns:
         Список нормализованных строк.
     """
-    return [s.lower().replace("ё", "е") for s in lines]
+    return [inscription_compare_key(s) for s in lines]
 
 
 def _flush_batch(
@@ -1519,6 +1750,7 @@ def _flush_batch(
 
     existing_plots: dict[int, dict[str, Any]] = {}
     existing_lines_by_gid: dict[int, list[str]] = {}
+    existing_fio_by_gid: dict[int, list[tuple[str, str, str | None, str | None, str | None]]] = {}
 
     if check_existing_in_db:
         gids = list(by_gid.keys())
@@ -1554,12 +1786,16 @@ def _flush_batch(
             ex_list = list(existing_plots.keys())
             ex_ph = ",".join("?" for _ in ex_list)
             p_rows = conn.execute(
-                f"SELECT global_id, raw_line FROM persons "
+                f"SELECT global_id, raw_line, fio_norm, surname, firstname, patronymic "
+                f"FROM persons "
                 f"WHERE global_id IN ({ex_ph}) ORDER BY id",
                 ex_list,
             ).fetchall()
             for r in p_rows:
                 existing_lines_by_gid.setdefault(int(r[0]), []).append(r[1])
+                existing_fio_by_gid.setdefault(int(r[0]), []).append(
+                    (r[1], r[2], r[3], r[4], r[5])
+                )
 
     plots_to_insert: list[tuple[Any, ...]] = []
     plots_to_upsert: list[tuple[Any, ...]] = []
@@ -1604,10 +1840,25 @@ def _flush_batch(
         else:
             old_date: str | None = old_plot["source_date"]
             stored_lines = existing_lines_by_gid.get(gid, [])
-            # Строки, импортированные до нормализации регистра ФИО, приводятся к ней же;
-            # если регистр поменялся, надписи участка перезаписываются
-            old_lines = [normalize_name_case(line) for line in stored_lines]
-            case_fixed = old_lines != stored_lines
+            # Строки, импортированные старыми версиями, проходят текущую очистку
+            # (невидимые символы, пробелы, латинские двойники, регистр ФИО), а их
+            # поисковая форма — текущую свёртку (дореформенная орфография). Свёртка
+            # только дополняет прежнюю, поэтому для неизменившейся строки достаточно
+            # проверить, меняет ли normalize_text сохранённую форму. Строки со «*» старые
+            # версии делили на слова иначе («Карт*ва» — два слова, «А***Алексеевна» —
+            # одно), поэтому такие строки разбираются заново и сверяются все поля ФИО.
+            # После очистки строки, отличавшиеся только пробелами, совпадают, поэтому
+            # повторы убираются (deduplicate_inscriptions) — иначе ветки, которые
+            # оставляют прежние надписи, записали бы дубли обратно.
+            # Если что-то изменилось, надписи участка перезаписываются.
+            old_lines = deduplicate_inscriptions(
+                [cleaned for cleaned in map(clean_inscription_line, stored_lines) if cleaned]
+            )
+            stored_outdated = old_lines != stored_lines or any(
+                normalize_text(fio) != fio
+                or ("*" in raw and _parsed_fio(raw) != (fio, surname, firstname, patronymic))
+                for raw, fio, surname, firstname, patronymic in existing_fio_by_gid.get(gid, [])
+            )
 
             new_is_newer = source_date is not None and (
                 old_date is None or source_date > old_date
@@ -1669,46 +1920,23 @@ def _flush_batch(
                 merged_ring = plot.ring if plot.ring is not None else old_plot["ring"]
                 merged_date = source_date if new_is_newer else (source_date or old_date)
 
+            # Итоговые надписи участка. Перезапись нужна, если они отличаются от
+            # сохранённых хоть одним символом (в том числе исправленной буквой) или
+            # поисковые поля сохранённых строк устарели (stored_outdated).
             if new_is_newer:
-                if dedup_new:
-                    final_lines = dedup_new
-                    need_replace_persons = _norm_inscription_list(
-                        old_lines
-                    ) != _norm_inscription_list(dedup_new)
-                else:
-                    final_lines = old_lines
-                    need_replace_persons = False
+                final_lines = dedup_new or old_lines
             elif new_is_older:
-                if old_lines:
-                    final_lines = old_lines
-                    need_replace_persons = False
-                elif dedup_new:
-                    final_lines = dedup_new
-                    need_replace_persons = True
-                else:
-                    final_lines = []
-                    need_replace_persons = False
+                final_lines = old_lines or dedup_new
+            elif not dedup_new or not old_lines:
+                final_lines = dedup_new or old_lines
+            elif _norm_inscription_list(old_lines) == _norm_inscription_list(dedup_new):
+                # Та же выгрузка или другой файл с той же датой: при совпадающих
+                # надписях остаются сохранённые, кроме записанных старой версией —
+                # их заменяют строки, очищенные по текущим правилам
+                final_lines = dedup_new if stored_outdated else old_lines
             else:
-                if not dedup_new:
-                    final_lines = old_lines
-                    need_replace_persons = False
-                elif not old_lines:
-                    final_lines = dedup_new
-                    need_replace_persons = True
-                else:
-                    old_norms = _norm_inscription_list(old_lines)
-                    new_norms = _norm_inscription_list(dedup_new)
-                    if old_norms == new_norms:
-                        final_lines = old_lines
-                        need_replace_persons = False
-                    else:
-                        final_lines = deduplicate_inscriptions(old_lines + dedup_new)
-                        need_replace_persons = (
-                            _norm_inscription_list(final_lines) != old_norms
-                        )
-
-            if case_fixed and final_lines:
-                need_replace_persons = True
+                final_lines = deduplicate_inscriptions(old_lines + dedup_new)
+            need_replace_persons = stored_outdated or final_lines != stored_lines
 
             has_tomb = (
                 1
@@ -2150,6 +2378,125 @@ def list_input_sources(
     }
 
 
+AUTO_ZIP_DATE_TIME = (2020, 1, 1, 0, 0, 0)
+"""Метка времени внутри .zip, которые программа создаёт сама при загрузке через браузер."""
+
+_DATA_EXTENSIONS = (".json", ".csv", ".xml", ".xlsx")
+"""Расширения выгрузок, которые в имени файла могут стоять перед «.zip»."""
+
+
+def _unique_input_path(in_path: Path, name: str) -> Path:
+    """Возвращает свободный путь в input/: при занятом имени добавляет _1, _2, … перед расширениями.
+
+    Вставка идёт перед цепочкой расширений («dump.xml.zip» → «dump_1.xml.zip»). В цепочку
+    входит последнее расширение и предыдущее, только если это формат выгрузки
+    (.json/.csv/.xml/.xlsx): точки в датах («Выгрузка ДД.ММ.ГГГГ.xlsx») — часть имени.
+
+    Args:
+        in_path: Папка input/.
+        name: Желаемое имя файла.
+
+    Returns:
+        Путь к ещё не существующему файлу.
+    """
+    dest = in_path / name
+    if not dest.exists():
+        return dest
+    parts = Path(name).suffixes
+    chain = parts[-2:] if len(parts) > 1 and parts[-2].lower() in _DATA_EXTENSIONS else parts[-1:]
+    suffixes = "".join(chain)
+    stem = name[: len(name) - len(suffixes)] if suffixes else name
+    idx = 1
+    while dest.exists():
+        dest = in_path / f"{stem}_{idx}{suffixes}"
+        idx += 1
+    return dest
+
+
+def migrate_auto_zip_names(input_dir: str | Path, db_path: str | Path | None) -> list[tuple[str, str]]:
+    """Переименовывает архивы, созданные старыми версиями при загрузке: «X.zip» → «X.xml.zip».
+
+    Версии 0.2.2 и более ранние при загрузке несжатой выгрузки заменяли расширение
+    («data.xml» → «data.zip»), теперь — дописывает «.zip» («data.xml.zip»). Свой архив
+    узнаётся по признакам, которые программа ставила сама: ровно один файл внутри,
+    его имя — имя архива с расширением .json/.csv/.xml, метка времени AUTO_ZIP_DATE_TIME.
+    При занятом имени старые версии добавляли номер («data_1.zip» с «data.xml» внутри);
+    такие архивы получают «data_1.xml.zip».
+    Содержимое не меняется (SHA-256 прежний), поэтому история импорта остаётся
+    привязанной к файлу; имя в import_history обновляется для единообразия.
+    Если файл с новым именем уже есть, архив не трогается.
+
+    Args:
+        input_dir: Папка input/.
+        db_path: Путь к базе (или None — историю не обновлять).
+
+    Returns:
+        Список переименований (старое имя, новое имя).
+    """
+    in_path = Path(input_dir)
+    if not in_path.is_dir():
+        return []
+    renamed: list[tuple[str, str]] = []
+    for p in sorted(in_path.iterdir()):
+        if not p.is_file() or p.name.startswith(".") or p.suffix.lower() != ".zip":
+            continue
+        if len(p.suffixes) > 1 and p.suffixes[-2].lower() in (".json", ".csv", ".xml"):
+            continue
+        try:
+            with zipfile.ZipFile(p, "r") as zf:
+                infos = zf.infolist()
+        except (zipfile.BadZipFile, OSError):
+            continue
+        if len(infos) != 1:
+            continue
+        info = infos[0]
+        inner = Path(info.filename)
+        if (
+            info.date_time != AUTO_ZIP_DATE_TIME
+            or info.filename != inner.name
+            or inner.suffix.lower() not in (".json", ".csv", ".xml")
+            or not (
+                p.stem == inner.stem
+                or re.fullmatch(rf"{re.escape(inner.stem)}_\d+", p.stem)
+            )
+        ):
+            continue
+        new_path = in_path / f"{p.stem}{inner.suffix}.zip"
+        if new_path.exists():
+            logger.warning(
+                "Архив %s не переименован в %s: файл с таким именем уже есть.",
+                p.name,
+                new_path.name,
+            )
+            continue
+        try:
+            p.rename(new_path)
+        except OSError as exc:
+            logger.warning("Не удалось переименовать %s в %s: %s", p.name, new_path.name, exc)
+            continue
+        logger.info("Архив выгрузки переименован: %s → %s", p.name, new_path.name)
+        renamed.append((p.name, new_path.name))
+
+    if renamed and db_path is not None and Path(db_path).is_file():
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=30.0)
+            try:
+                has_history = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'import_history'"
+                ).fetchone()
+                if has_history:
+                    conn.executemany(
+                        "UPDATE import_history SET file_name = ? WHERE file_name = ?",
+                        [(new, old) for old, new in renamed],
+                    )
+                    conn.commit()
+            finally:
+                conn.close()
+        except sqlite3.Error as exc:
+            logger.warning("Не удалось обновить имена файлов в истории импорта: %s", exc)
+    return renamed
+
+
 def _compress_file_to_deterministic_zip(
     src_path: Path,
     arcname: str,
@@ -2168,7 +2515,7 @@ def _compress_file_to_deterministic_zip(
     Returns:
         Кортеж (sha256_hex, size_bytes) созданного архива.
     """
-    zinfo = zipfile.ZipInfo(filename=arcname, date_time=(2020, 1, 1, 0, 0, 0))
+    zinfo = zipfile.ZipInfo(filename=arcname, date_time=AUTO_ZIP_DATE_TIME)
     zinfo.compress_type = zipfile.ZIP_DEFLATED
     with zipfile.ZipFile(dst_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
         with src_path.open("rb") as in_f, zf.open(zinfo, "w") as out_f:
@@ -2187,7 +2534,7 @@ def save_uploaded_stream_to_input(
     """Потоково сохраняет загруженный из браузера файл во временный файл и переносит в input/ без дубликатов.
 
     Несжатые текстовые выгрузки (.json, .csv, .xml) автоматически сжимаются в .zip
-    для экономии места на диске. Уже сжатые файлы (.zip, .gz, .xlsx) сохраняются как есть.
+    для экономии места на диске; к имени дописывается «.zip» («data.xml» → «data.xml.zip»). Уже сжатые файлы (.zip, .gz, .xlsx) сохраняются как есть.
     Если в папке input/ уже есть файл с таким же размером и SHA-256, временный файл
     удаляется, а функция возвращает путь к уже существующему файлу в input/.
 
@@ -2297,8 +2644,7 @@ def save_uploaded_stream_to_input(
                         "bytes_total": content_length,
                     }
                 )
-            zip_stem = Path(safe_name).stem or "uploaded_dataset"
-            dest_name = f"{zip_stem}.zip"
+            dest_name = f"{safe_name}.zip"
             temp_zip = t_path / f".upload_{os.getpid()}_{int(time.time() * 1000)}_{dest_name}"
             new_sha256, new_size = _compress_file_to_deterministic_zip(
                 temp_file, safe_name, temp_zip
@@ -2318,15 +2664,7 @@ def save_uploaded_stream_to_input(
                         return existing, new_sha256, True
 
         # Если файла с таким содержимым в input/ ещё нет — переносим в input/
-        dest = in_path / dest_name
-        if dest.exists():
-            stem = dest.stem
-            suffix = dest.suffix
-            idx = 1
-            while dest.exists():
-                dest = in_path / f"{stem}_{idx}{suffix}"
-                idx += 1
-
+        dest = _unique_input_path(in_path, dest_name)
         os.replace(file_to_store, dest)
         return dest, new_sha256, False
     finally:

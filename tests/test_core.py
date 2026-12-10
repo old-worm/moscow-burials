@@ -22,7 +22,7 @@ import urllib.request
 import zipfile
 
 from scripts.web import _is_our_server_running, resolve_app_data_dirs
-from src.db import clear_db, migrate_legacy_db_file
+from src.db import clear_db, ensure_db_initialized, migrate_legacy_db_file
 from src.diag import save_and_reveal_diagnostic_zip, setup_app_logging
 from src.geometry import decode_ring, encode_ring, extract_outer_ring
 from src.importer import (
@@ -32,24 +32,31 @@ from src.importer import (
     detect_source_date,
     import_file,
     list_input_sources,
+    _unique_input_path,
+    migrate_auto_zip_names,
     save_uploaded_stream_to_input,
     validate_source_file,
 )
 from src.models import PersonFilter, SearchQuery
 from src.parser import (
     build_urls,
+    clean_text,
     deduplicate_inscriptions,
     extract_geo_info,
+    fix_mixed_script_words,
+    fold_for_search,
     format_age,
     format_display_inscription,
     normalize_name_case,
     parse_inscription_line,
+    split_star_words,
     parse_place_number,
     split_display_inscription,
     split_inscription_cell,
 )
 from src.search import (
     _strip_flexion,
+    _tokenize_fio_query,
     get_db_meta,
     parse_date_filter_expr,
     search_plots,
@@ -167,6 +174,21 @@ class ParserEdgeCasesTest(unittest.TestCase):
                 "Щукина Людмила Александровна,16.03.1954,18.12.2015",
                 "Чемагин Юрий Константинович,23.08.1940,14.05.2016",
             ],
+        )
+
+    def test_deduplication_ignores_extra_spaces(self) -> None:
+        """Строки, различающиеся только числом пробелов, — одна надпись; остаётся без лишних пробелов."""
+        raw = [
+            "Кокорин(а) А  В,год 1928",
+            "Кокорин(а) А В,год 1928",
+            "Денисов(а) Н  Н",
+            "Денисов(а) Н Н,год 1942",
+            "ГИДУЛЯНОВ А  А",
+            "Гидулянов А  А",
+        ]
+        self.assertEqual(
+            deduplicate_inscriptions(raw),
+            ["Кокорин(а) А В,год 1928", "Денисов(а) Н Н,год 1942", "Гидулянов А  А"],
         )
 
 
@@ -883,12 +905,12 @@ class ImportMergeAndSearchTest(unittest.TestCase):
         # 2. Определение даты из имени файла и игнорирование заглушки 2999-01-01
         self.assertIsNone(detect_source_date("data-64023-2999-01-01.csv"))
         self.assertEqual(
-            detect_source_date("Реестр (версия от 19.03.2024).csv"),
-            "2024-03-19",
+            detect_source_date("Реестр (версия от 01.03.2024).csv"),
+            "2024-03-01",
         )
 
         # 3. Слияние по дате актуальности и полноте:
-        # Загружаем свежий срез 2024-03-19 с исправленной надписью для 2606331479
+        # Загружаем свежий срез 2024-03-01 с исправленной надписью для 2606331479
         fresh_db = self.root / "fresh.db"
         csv_2023 = self.root / "dump_2023-11-16.csv"
         csv_2023.write_text(
@@ -897,7 +919,7 @@ class ImportMergeAndSearchTest(unittest.TestCase):
             '"Inscription:Старая Ошибочная Запись,год 1950,год 2010\n\n";"Алексеевское";"2606338129"\n',
             encoding="utf-8",
         )
-        csv_2024 = self.root / "dump_19.03.2024.csv"
+        csv_2024 = self.root / "dump_01.03.2024.csv"
         csv_2024.write_text(
             "PlaceNumber;GraveType;HasTombstone;Inscription;Cemetery;global_id;geoData\n"
             f'"";"гробом в землю";"да";'
@@ -968,7 +990,7 @@ class ImportMergeAndSearchTest(unittest.TestCase):
         cyr_tmp = cyr_base / "tmp"
         cyr_log = cyr_base / "logs" / "app.log"
         cyr_input.mkdir(parents=True, exist_ok=True)
-        cyr_csv = cyr_input / "Выгрузка реестра (19.03.2024).csv"
+        cyr_csv = cyr_input / "Выгрузка реестра (01.03.2024).csv"
         cyr_csv.write_bytes(payload)
 
         st_cyr = import_file(cyr_csv, cyr_db)
@@ -1336,10 +1358,10 @@ class InputValidationTest(unittest.TestCase):
         ).encode("utf-8")
         zip_json = self.root / "backup_2026-01-01.zip"
         with zipfile.ZipFile(zip_json, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("__MACOSX/._data-64023-2025-10-04.json", b"garbage")
-            zf.writestr("data-64023-2025-10-04.json", json_payload)
-        # Дата из имени файла внутри архива (2025-10-04) приоритетнее имени архива (2026-01-01)
-        self.assertEqual(detect_source_date(zip_json), "2025-10-04")
+            zf.writestr("__MACOSX/._data-64023-2025-01-04.json", b"garbage")
+            zf.writestr("data-64023-2025-01-04.json", json_payload)
+        # Дата из имени файла внутри архива (2025-01-04) приоритетнее имени архива (2026-01-01)
+        self.assertEqual(detect_source_date(zip_json), "2025-01-04")
         stats_zj = import_file(zip_json, self.db_path)
         self.assertEqual(stats_zj.plots_inserted, 1)
 
@@ -1349,10 +1371,10 @@ class InputValidationTest(unittest.TestCase):
             "9001002;Ваганьковское;ЗИ/017/2/5;захоронение гробом в землю;да;"
             "Inscription:Сидорова Анна Петровна,год 1930,год 2005\n"
         ).encode("utf-8")
-        gz_csv = self.root / "data-64023-2025-10-05.csv.gz"
+        gz_csv = self.root / "data-64023-2025-01-05.csv.gz"
         with gzip.open(gz_csv, "wb") as gf:
             gf.write(csv_bytes)
-        self.assertEqual(detect_source_date(gz_csv), "2025-10-05")
+        self.assertEqual(detect_source_date(gz_csv), "2025-01-05")
         stats_gc = import_file(gz_csv, self.db_path)
         self.assertEqual(stats_gc.plots_inserted, 1)
 
@@ -1380,12 +1402,12 @@ class InputValidationTest(unittest.TestCase):
         saved_path, sha1, is_dup1 = save_uploaded_stream_to_input(
             io.BytesIO(json_payload),
             len(json_payload),
-            "data-64023-2025-10-04.json",
+            "data-64023-2025-01-04.json",
             in_dir,
             tmp_dir,
         )
         self.assertFalse(is_dup1)
-        self.assertEqual(saved_path.name, "data-64023-2025-10-04.zip")
+        self.assertEqual(saved_path.name, "data-64023-2025-01-04.json.zip")
         self.assertTrue(zipfile.is_zipfile(saved_path))
         self.assertEqual(validate_source_file(saved_path), "json")
 
@@ -1393,7 +1415,7 @@ class InputValidationTest(unittest.TestCase):
         saved_path2, sha2, is_dup2 = save_uploaded_stream_to_input(
             io.BytesIO(json_payload),
             len(json_payload),
-            "data-64023-2025-10-04.json",
+            "data-64023-2025-01-04.json",
             in_dir,
             tmp_dir,
         )
@@ -1404,8 +1426,116 @@ class InputValidationTest(unittest.TestCase):
         # Список файлов в input/ видит .zip и .gz
         sources = list_input_sources(in_dir, self.db_path)
         self.assertEqual(
-            [f["file_name"] for f in sources["files"]], ["data-64023-2025-10-04.zip"]
+            [f["file_name"] for f in sources["files"]], ["data-64023-2025-01-04.json.zip"]
         )
+
+        # Другой файл с тем же именем получает суффикс перед цепочкой расширений
+        other_payload = json_payload.replace(b"9001001", b"9001009")
+        saved_other, _, is_dup_other = save_uploaded_stream_to_input(
+            io.BytesIO(other_payload),
+            len(other_payload),
+            "data-64023-2025-01-04.json",
+            in_dir,
+            tmp_dir,
+        )
+        self.assertFalse(is_dup_other)
+        self.assertEqual(saved_other.name, "data-64023-2025-01-04_1.json.zip")
+        saved_other.unlink()
+
+    def test_unique_input_path_keeps_dates_in_name(self) -> None:
+        """Номер вставляется перед расширением выгрузки, а не между частями даты."""
+        in_dir = self.root / "in_unique"
+        in_dir.mkdir()
+        cases = {
+            "Выгрузка 05.01.2025.xlsx": "Выгрузка 05.01.2025_1.xlsx",
+            "data-64023-2025-01-05.xml.zip": "data-64023-2025-01-05_1.xml.zip",
+            "Выгрузка 05.01.2025.json.zip": "Выгрузка 05.01.2025_1.json.zip",
+            "dump.v2.zip": "dump.v2_1.zip",
+            "dump": "dump_1",
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(_unique_input_path(in_dir, name).name, name)
+                (in_dir / name).write_bytes(b"x")
+                self.assertEqual(_unique_input_path(in_dir, name).name, expected)
+
+    def test_auto_zip_names_from_old_versions_are_migrated(self) -> None:
+        """Архивы «X.zip», созданные старыми версиями при загрузке, становятся «X.json.zip»."""
+        json_payload = json.dumps(
+            [{"global_id": 9001001, "Cemetery": "Ваганьковское", "PlaceNumber": "ЗИ/078/3/1"}],
+            ensure_ascii=False,
+        ).encode("utf-8")
+        in_dir = self.root / "in_old"
+        saved, _, _ = save_uploaded_stream_to_input(
+            io.BytesIO(json_payload),
+            len(json_payload),
+            "data-64023-2025-01-04.json",
+            in_dir,
+            self.root / "tmp_old",
+        )
+        old_style = saved.with_name("data-64023-2025-01-04.zip")
+        saved.rename(old_style)
+        import_file(old_style, self.db_path)
+
+        # Чужой архив (своя метка времени) и архив с другим именем внутри не трогаются
+        foreign = in_dir / "backup.zip"
+        with zipfile.ZipFile(foreign, "w") as zf:
+            zf.writestr("backup.json", json_payload)
+        renamed_inner = in_dir / "other.zip"
+        with zipfile.ZipFile(renamed_inner, "w") as zf:
+            zf.writestr(zipfile.ZipInfo("dump.json", date_time=(2020, 1, 1, 0, 0, 0)), json_payload)
+        # При занятом имени старые версии добавляли номер: «X_1.zip» с «X.json» внутри
+        numbered = in_dir / "data-64023-2025-01-04_1.zip"
+        with zipfile.ZipFile(numbered, "w") as zf:
+            zf.writestr(
+                zipfile.ZipInfo("data-64023-2025-01-04.json", date_time=(2020, 1, 1, 0, 0, 0)),
+                json_payload + b" ",
+            )
+        not_numbered = in_dir / "data-64023-2025-01-04_x.zip"
+        with zipfile.ZipFile(not_numbered, "w") as zf:
+            zf.writestr(
+                zipfile.ZipInfo("data-64023-2025-01-04.json", date_time=(2020, 1, 1, 0, 0, 0)),
+                json_payload,
+            )
+
+        renamed = migrate_auto_zip_names(in_dir, self.db_path)
+        self.assertEqual(
+            renamed,
+            [
+                ("data-64023-2025-01-04.zip", "data-64023-2025-01-04.json.zip"),
+                ("data-64023-2025-01-04_1.zip", "data-64023-2025-01-04_1.json.zip"),
+            ],
+        )
+        self.assertEqual(
+            sorted(p.name for p in in_dir.iterdir()),
+            [
+                "backup.zip",
+                "data-64023-2025-01-04.json.zip",
+                "data-64023-2025-01-04_1.json.zip",
+                "data-64023-2025-01-04_x.zip",
+                "other.zip",
+            ],
+        )
+        sources = list_input_sources(in_dir, self.db_path)
+        by_name = {f["file_name"]: f for f in sources["files"]}
+        self.assertTrue(by_name["data-64023-2025-01-04.json.zip"]["imported"])
+        self.assertEqual(sources["history"][0]["file_name"], "data-64023-2025-01-04.json.zip")
+
+        # Повторный запуск ничего не делает; при занятом новом имени старый архив остаётся
+        self.assertEqual(migrate_auto_zip_names(in_dir, self.db_path), [])
+        shutil.copy(in_dir / "data-64023-2025-01-04.json.zip", old_style)
+        self.assertEqual(migrate_auto_zip_names(in_dir, self.db_path), [])
+        self.assertTrue(old_style.exists())
+
+        # Повторная загрузка того же JSON находит уже сохранённый архив
+        _, _, is_dup = save_uploaded_stream_to_input(
+            io.BytesIO(json_payload),
+            len(json_payload),
+            "data-64023-2025-01-04.json",
+            in_dir,
+            self.root / "tmp_old",
+        )
+        self.assertTrue(is_dup)
 
     def test_3_xls_pdf_and_html_disguised_as_datasets(self) -> None:
         """П.3: Старый Excel .xls (OLE2), .pdf и сохранённая веб-страница .html (в т.ч. под чужим расширением)."""
@@ -1847,6 +1977,161 @@ class PlotGeometryTest(unittest.TestCase):
         self.assertIsNone(extract_outer_ring(""))
         self.assertIsNone(extract_outer_ring(None))
 
+    def test_xml_flat_geodata_is_imported(self) -> None:
+        """XML data.mos.ru: windows-1251, XML 1.1, плоский список <coordinates> в geoData."""
+        closed = [*self.RING, self.RING[0]]
+        coords = "".join(
+            f"<coordinates>{lon}</coordinates><coordinates>{lat}</coordinates>"
+            for lon, lat in closed
+        )
+        xml_text = (
+            '<?xml version="1.1" encoding="windows-1251"?><catalog><array><item>'
+            "<PlaceNumber>ЗИ/002/3.3/1667</PlaceNumber><GraveType>урной в землю</GraveType>"
+            "<HasTombstone>да</HasTombstone>"
+            "<Inscription><Inscription>Щукина Людмила Александровна,16.03.1954,18.12.2015"
+            "</Inscription></Inscription>"
+            "<Cemetery>Алексеевское</Cemetery><global_id>2606331479</global_id>"
+            f"<geoData>{coords}<type>Polygon</type></geoData><geodata_center></geodata_center>"
+            "</item></array></catalog>"
+        )
+        xml_path = self.root / "data-64023-2025-01-05.xml"
+        xml_path.write_bytes(xml_text.encode("cp1251"))
+
+        import_file(xml_path, self.db_path)
+        self._assert_ring_close(self._stored_ring(), self.RING)
+        plot = search_plots(self.db_path, SearchQuery(global_id=2606331479)).results[0]
+        self.assertAlmostEqual(plot.lon, 37.646267, delta=1e-6)
+        self.assertAlmostEqual(plot.lat, 55.817819, delta=1e-6)
+        self.assertGreater(plot.area, 0)
+
+    def test_xml_geo_obj_splits_rings_and_rejects_garbage(self) -> None:
+        """Плоские кольца режутся по точке замыкания; нечётное число чисел — не геометрия."""
+        import xml.etree.ElementTree as ET
+
+        from src.importer import _xml_geo_to_obj
+
+        def geo(values: list[float], gtype: str) -> ET.Element:
+            body = "".join(f"<coordinates>{v}</coordinates>" for v in values)
+            return ET.fromstring(f"<geoData>{body}<type>{gtype}</type></geoData>")
+
+        sq = [0, 0, 1, 0, 1, 1, 0, 1, 0, 0]
+        tri = [5, 5, 6, 5, 5, 6, 5, 5]
+        multi = _xml_geo_to_obj(geo(sq + tri, "MultiPolygon"))
+        self.assertEqual(len(multi["coordinates"]), 2)
+        self.assertEqual(multi["coordinates"][1][0][0], [5.0, 5.0])
+        # Кольцо внутри внешнего — дыра того же полигона, а не отдельный полигон
+        big = [0, 0, 4, 0, 4, 4, 0, 4, 0, 0]
+        hole = [1, 1, 2, 1, 2, 2, 1, 2, 1, 1]
+        holed = _xml_geo_to_obj(geo(big + hole + tri, "MultiPolygon"))
+        self.assertEqual([len(p) for p in holed["coordinates"]], [2, 1])
+        self.assertEqual(holed["coordinates"][0][1][0], [1.0, 1.0])
+        # Дыра, касающаяся внешнего кольца вершиной, — тоже дыра
+        touching = [4, 2, 3, 3, 3, 1, 4, 2]
+        self.assertEqual(
+            [len(p) for p in _xml_geo_to_obj(geo(big + touching, "MultiPolygon"))["coordinates"]],
+            [2],
+        )
+        # Соседняя (общее ребро), совпадающая и пересекающая части — отдельные полигоны
+        neighbour = [0, 0, -3, 0, -3, 3, 0, 3, 0, 0]
+        overlap = [3, 3, 6, 3, 6, 6, 3, 6, 3, 3]
+        for other in (neighbour, big, overlap):
+            parts = _xml_geo_to_obj(geo(big + other, "MultiPolygon"))["coordinates"]
+            self.assertEqual([len(p) for p in parts], [1, 1])
+        # Остров внутри дыры — отдельный полигон
+        island = [1.2, 1.2, 1.8, 1.2, 1.8, 1.8, 1.2, 1.8, 1.2, 1.2]
+        parts = _xml_geo_to_obj(geo(big + hole + island, "MultiPolygon"))["coordinates"]
+        self.assertEqual([len(p) for p in parts], [2, 1])
+        # Кольцо, вершины которого внутри вогнутого внешнего, а ребро выходит наружу, — не дыра
+        u_shape = [0, 0, 3, 0, 3, 3, 2, 3, 2, 1, 1, 1, 1, 3, 0, 3, 0, 0]
+        bridge = [0.5, 2, 2.5, 2, 2.5, 2.5, 0.5, 2.5, 0.5, 2]
+        parts = _xml_geo_to_obj(geo(u_shape + bridge, "MultiPolygon"))["coordinates"]
+        self.assertEqual([len(p) for p in parts], [1, 1])
+        # Треугольник в вырезе Г-образной дыры лежит вне её: это вторая дыра, а не остров
+        frame = [0, 0, 10, 0, 10, 10, 0, 10, 0, 0]
+        l_hole = [1, 1, 5, 1, 5, 3, 3, 3, 3, 5, 1, 5, 1, 1]
+        notch = [3, 3, 5, 3, 3, 5, 3, 3]
+        parts = _xml_geo_to_obj(geo(frame + l_hole + notch, "MultiPolygon"))["coordinates"]
+        self.assertEqual([len(p) for p in parts], [3])
+        # Вершина дыры на наклонном ребре, округлённая до 1e-9°, — на границе, а не снаружи
+        outer = [37.646462030, 55.817170187, 37.646449234, 55.817172472,
+                 37.646446949, 55.817159676, 37.646459745, 55.817157391,
+                 37.646462030, 55.817170187]
+        t_hole = [37.646454148, 55.817171595, 37.646452107, 55.817167557,
+                  37.646454667, 55.817167101, 37.646454148, 55.817171595]
+        parts = _xml_geo_to_obj(geo(outer + t_hole, "MultiPolygon"))["coordinates"]
+        self.assertEqual([len(p) for p in parts], [2])
+        # nan / inf — геометрии нет, импорт не падает
+        for bad in ("nan", "inf", "1e999"):
+            self.assertIsNone(_xml_geo_to_obj(geo([0, 0, 1, 0, bad, 1, 0, 0], "Polygon")), bad)
+        # Вырожденное кольцо A, B, A не поглощает следующее кольцо
+        degenerate = [37.6, 55.8, 37.61, 55.8, 37.6, 55.8]
+        square = [37.7, 55.9, 37.7001, 55.9, 37.7001, 55.9001, 37.7, 55.9001, 37.7, 55.9]
+        parts = _xml_geo_to_obj(geo(degenerate + square, "MultiPolygon"))["coordinates"]
+        self.assertEqual([len(p[0]) for p in parts], [5])
+        # Задвоенная замыкающая вершина не начинает лишнее кольцо
+        doubled = square + [37.7, 55.9]
+        far = [37.8, 55.9, 37.8001, 55.9, 37.8001, 55.9001, 37.8, 55.9]
+        parts = _xml_geo_to_obj(geo(doubled + far, "MultiPolygon"))["coordinates"]
+        self.assertEqual([len(p[0]) for p in parts], [5, 4])
+        self.assertEqual(parts[1][0][0], [37.8, 55.9])
+        # Части, касающиеся в замыкающей вершине: следующее кольцо начинается с неё же
+        touching_parts = [0, 0, 1, 0, 1, 1, 0, 0, 0, 0, -1, 0, -1, -1, 0, 0]
+        parts = _xml_geo_to_obj(geo(touching_parts, "MultiPolygon"))["coordinates"]
+        self.assertEqual([len(p[0]) for p in parts], [4, 4])
+
+        poly = _xml_geo_to_obj(geo(sq + tri, "Polygon"))
+        self.assertEqual(len(poly["coordinates"]), 2)
+        self.assertEqual(_xml_geo_to_obj(geo([37, 55], "Point"))["coordinates"], [37.0, 55.0])
+        self.assertIsNone(_xml_geo_to_obj(geo([37, 55, 38], "Polygon")))
+        self.assertIsNone(_xml_geo_to_obj(geo([], "Polygon")))
+
+    def test_out_of_range_coordinates_mean_no_geometry(self) -> None:
+        """NaN, Infinity и 1e308 в geoData / geodata_center: геометрии нет, импорт не падает."""
+        good = [[37.6, 55.8], [37.6001, 55.8], [37.6001, 55.8001], [37.6, 55.8]]
+        bad_rings = [
+            [[37.6, 55.8], [float("inf"), 55.8], [37.7, 55.9], [37.6, 55.8]],
+            [[37.6, 55.8], [float("nan"), 55.8], [37.7, 55.9], [37.6, 55.8]],
+            [[37.6, 55.8], [1e308, 55.8], [37.7, 55.9], [37.6, 55.8]],
+        ]
+        records = [
+            {
+                "global_id": 9300001 + i,
+                "Cemetery": "Введенское",
+                "PlaceNumber": f"ЗИ/005/1/{i}",
+                "geoData": {"type": "Polygon", "coordinates": [ring]},
+            }
+            for i, ring in enumerate(bad_rings)
+        ]
+        records.append(
+            {
+                "global_id": 9300010,
+                "Cemetery": "Введенское",
+                "PlaceNumber": "ЗИ/005/1/10",
+                "geoData": {"type": "Polygon", "coordinates": [good]},
+                "geodata_center": {"type": "Point", "coordinates": [float("inf"), float("nan")]},
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "geo_2025-01-01.json"
+            src.write_text(json.dumps(records), encoding="utf-8")
+            db_path = Path(tmp) / "geo.db"
+            import_file(src, db_path)
+            conn = sqlite3.connect(db_path)
+            rows = dict(
+                (gid, (lon, lat))
+                for gid, lon, lat in conn.execute("SELECT global_id, lon, lat FROM plots")
+            )
+            rings = {gid for (gid,) in conn.execute("SELECT global_id FROM plot_geometry")}
+            conn.close()
+        for i in range(len(bad_rings)):
+            self.assertEqual(rows[9300001 + i], (None, None))
+            self.assertNotIn(9300001 + i, rings)
+        # Повреждённый центр игнорируется, координаты берутся из контура
+        lon, lat = rows[9300010]
+        self.assertAlmostEqual(lon, 37.60005, places=4)
+        self.assertAlmostEqual(lat, 55.80005, places=4)
+        self.assertIn(9300010, rings)
+
     def test_import_merge_follows_freshness_rules(self) -> None:
         """Контур сливается по тем же правилам, что lon/lat/area."""
         shifted = [(lon + 0.00001, lat) for lon, lat in self.RING]
@@ -1944,6 +2229,642 @@ class PlotGeometryTest(unittest.TestCase):
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+
+
+class TextCleanupTest(unittest.TestCase):
+    """Невидимые символы, латинские двойники и дореформенная орфография."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp_dir.name)
+        self.db_path = self.root / "clean.db"
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    def test_clean_text(self) -> None:
+        """Невидимые символы удаляются, любые пробелы — обычные одиночные."""
+        self.assertEqual(clean_text("Панкратов *\u00a0 Григорьевич"), "Панкратов * Григорьевич")
+        self.assertEqual(clean_text("Ива\u00adнов\u200d \ufeffПётр\u200e"), "Иванов Пётр")
+        self.assertEqual(clean_text("Иванов\u200bПётр"), "Иванов Пётр")
+        self.assertEqual(clean_text("  гробом\tв\u2009землю\x00 "), "гробом в землю")
+        self.assertEqual(clean_text("Кокорин(а) А  В"), "Кокорин(а) А В")
+        self.assertEqual(clean_text("№ РД/002"), "№ РД/002")
+
+    def test_fix_mixed_script_words(self) -> None:
+        """Латинские двойники меняются только в словах, где есть кириллица."""
+        cases = {
+            "Cергей Артeмов": "Сергей Артемов",
+            "Гераcимовна": "Герасимовна",
+            "Василiй": "Василій",
+            "Jоаннъ": "Іоаннъ",
+            "CАИДОВИЧ": "САИДОВИЧ",
+            "Пуzкова": "Пуzкова",
+            "John Smith, Иванов": "John Smith, Иванов",
+            "Анатолїа": "Анатолїа",
+            "Бедретдинов Заhир": "Бедретдинов Заһир",
+            "Hикитин": "Никитин",
+            "Р*даков Iwанн Симеwнович": "Р*даков Іѡанн Симеѡнович",
+            "Марbя Андреевна": "Марья Андреевна",
+            # иностранные слова с вкраплением кириллицы переводятся в латиницу
+            "Jenny Koggе": "Jenny Kogge",
+            "Czerniewska Walenсina": "Czerniewska Walencina",
+            "Viгgilio": "Virgilio",
+            # латинских букв больше — латиница, даже если они все похожи на русские
+            "Mеxico Tоkyo": "Mexico Tokyo",
+            # отдельная латинская буква в русской строке без латинских слов
+            "Строковская E М,год 1894": "Строковская Е М,год 1894",
+            "Грязнов А. C.,31.12.1926": "Грязнов А. С.,31.12.1926",
+            "Похоронен c женой": "Похоронен с женой",
+            # ... но не римская цифра, не буква в номере и не инициал в латинской строке
+            "МЗГИ -73 882 - I": "МЗГИ -73 882 - I",
+            "СП|144|25a 1 19|0001": "СП|144|25a 1 19|0001",
+            "Pilar Larasa A*raz, Иванов": "Pilar Larasa A*raz, Иванов",
+            # строчные t, m внутри русского слова; латинское большинство — латиница
+            "Пеtров Маmонтов": "Петров Мамонтов",
+            "Tоmas": "Tomas",
+            "Иванов b": "Иванов b",
+            # неоднозначные слова не трогаются
+            "Pelaбha": "Pelaбha",
+            "Ш*мсен*nар": "Ш*мсен*nар",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(fix_mixed_script_words(raw), expected)
+
+    def test_case_after_lookalike_fix(self) -> None:
+        """Регистр ФИО правится и в словах с дореформенными буквами (примеры из реестра)."""
+        from src.parser import clean_inscription_line
+
+        cases = {
+            "Казанцевъ Василiй iоаннович,10.03.1833,31.05.1908": "Казанцевъ Василій Іоаннович,10.03.1833,31.05.1908",
+            "Хотьковский Феодор jоаннович,16.02.1857": "Хотьковский Феодор Іоаннович,16.02.1857",
+            "Пѣтровъ ѳома Ильичъ": "Пѣтровъ Ѳома Ильичъ",
+            "ІВАНОВЪ ѲЕДОРЪ ІОАННОВИЧЪ": "Івановъ Ѳедоръ Іоанновичъ",
+            # «W» двойник только в нижнем регистре: исправляется после смены регистра
+            "РЕДАКОВ ІWАНН СИМЕWНОВИЧ": "Редаков Іѡанн Симеѡнович",
+            # римские цифры, в том числе кириллическими «І» и «Х», остаются заглавными
+            "НИКОЛАЙ ІІ": "Николай ІІ",
+            "КАРЛ ХІІ": "Карл ХІІ",
+            "ПЕТР XІ": "Петр ХІ",
+            "Людовик ХVІІІ": "Людовик ХVІІІ",
+            "ЛЮДОВИК XIV": "Людовик XIV",
+            # имена из «римских» букв — не цифры
+            "MÜLLER LILLI": "Müller Lilli",
+            # частица со знаками препинания вокруг — строчная
+            "ИВАНОВА (УРОЖД. ПЕТРОВА) АННА": "Иванова (урожд. Петрова) Анна",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(clean_inscription_line(raw), expected)
+                # Повторная очистка ничего не меняет: иначе повторный импорт
+                # каждый раз переписывал бы участок
+                self.assertEqual(clean_inscription_line(expected), expected)
+
+    def test_fold_for_search(self) -> None:
+        """Дореформенные и церковнославянские написания сводятся к современным."""
+        cases = {
+            "Василій": "василий",
+            "Василiй": "василий",
+            "Іоаннъ": "иоанн",
+            "Анатолїа": "анатолиа",
+            "Ѳеодоръ Пѣтуховъ": "феодор петухов",
+            "Мѵро": "миро",
+            "Подъячев Пётр": "подъячев петр",
+            "Петровъъ": "петров",
+            "Маһмудов": "махмудов",
+            "Іѡаннъ Симеѡновичъ": "иоанн симеонович",
+            # Заглавные латинские двойники в запросе (у строчных m, t пар нет)
+            "Mихаил Tарасов": "михаил тарасов",
+            "Hиколай Bасильевич": "николай васильевич",
+            "Иванов M.": "иванов м.",
+            # Свёртка делает из кириллической буквы двойник латинской: слово
+            # дочищается до одного алфавита за один вызов
+            "aһmed": "axmed",
+            "Koggѣ": "kogge",
+            "Pelaбha": "pelaбha",
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(fold_for_search(raw), expected)
+                # Повторная свёртка ничего не меняет: иначе повторный импорт
+                # считал бы такие строки устаревшими каждый раз
+                self.assertEqual(fold_for_search(expected), expected)
+
+    def _write_json(self, name: str, inscriptions: list[str], grave_type: str = "гробом в землю") -> Path:
+        path = self.root / name
+        path.write_text(
+            json.dumps(
+                [
+                    {
+                        "global_id": 9100001,
+                        "Cemetery": "Ваганьковское\u00a0",
+                        "PlaceNumber": "ЗИ/078/3/1\u200b",
+                        "GraveType": grave_type,
+                        "HasTombstone": "да",
+                        "Inscription": [{"Inscription": line} for line in inscriptions],
+                    }
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    def _find(self, fio: str) -> list[str]:
+        res = search_plots(self.db_path, SearchQuery(person1=PersonFilter(fio=fio)))
+        return [p.raw_line for r in res.results for p in r.persons if p.matched_p1]
+
+    def test_import_cleans_and_search_folds(self) -> None:
+        """В базу пишется чистый текст; поиск по современному написанию находит старое."""
+        lines = [
+            "Cергей Артeмов\u00a0Петрович,год 1900",
+            "Родiоновъ Василiй,год 1910",
+            "Jоаннъ Jосифовичъ",
+            "Анатолїа",
+        ]
+        import_file(
+            self._write_json("dump_2025-01-01.json", lines, grave_type="урной в\u00a0землю"),
+            self.db_path,
+        )
+        plot = search_plots(self.db_path, SearchQuery(global_id=9100001)).results[0]
+        self.assertEqual(plot.cemetery_name, "Ваганьковское")
+        self.assertEqual(plot.place_number, "ЗИ/078/3/1")
+        self.assertEqual(plot.grave_type, 3)
+        self.assertEqual(
+            [p.raw_line for p in plot.persons],
+            [
+                "Сергей Артемов Петрович,год 1900",
+                "Родіоновъ Василій,год 1910",
+                "Іоаннъ Іосифовичъ",
+                "Анатолїа",
+            ],
+        )
+        self.assertEqual(self._find("Сергей Артемов"), ["Сергей Артемов Петрович,год 1900"])
+        # Заглавная латинская T в запросе, вставленном из другого источника
+        self.assertEqual(
+            self._find("Сергей Артемов ПЕTРОВИЧ"), ["Сергей Артемов Петрович,год 1900"]
+        )
+        self.assertEqual(self._find("Родионов Василий"), ["Родіоновъ Василій,год 1910"])
+        self.assertEqual(self._find("Иоанн Иосифович"), ["Іоаннъ Іосифовичъ"])
+        self.assertEqual(self._find('"Іоаннъ"'), ["Іоаннъ Іосифовичъ"])
+        self.assertEqual(self._find("Анатолиа"), ["Анатолїа"])
+
+    def test_reimport_upgrades_lines_from_old_versions(self) -> None:
+        """Повторный импорт исправляет строки и поисковую форму, записанные старой версией."""
+        lines = ["Cергей Артeмов,год 1900", "Іоаннъ Петровъ,год 1910"]
+        path = self._write_json("dump_2025-01-01.json", lines)
+        import_file(path, self.db_path)
+        # Так эти строки записывала версия 0.2.2: текст как есть, поисковая форма без свёртки
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "UPDATE persons SET raw_line = 'Cергей Артeмов,год 1900', fio_norm = 'cергей артeмов' "
+            "WHERE raw_line LIKE 'Сергей%'"
+        )
+        # «і» не входила в [а-я], поэтому фамилией становилось «оаннъ»
+        conn.execute(
+            "UPDATE persons SET fio_norm = 'іоаннъ петровъ', surname = 'оаннъ', "
+            "firstname = 'петровъ' WHERE raw_line LIKE 'Іоаннъ%'"
+        )
+        conn.execute("INSERT INTO persons_fts(persons_fts) VALUES ('rebuild')")
+        conn.execute("INSERT INTO persons_trigram(persons_trigram) VALUES ('rebuild')")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self._find("Иоанн Петров"), [])
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DELETE FROM import_history")
+        conn.commit()
+        conn.close()
+        stats = import_file(path, self.db_path)
+        self.assertEqual(stats.plots_updated, 1)
+        self.assertEqual(self._find("Сергей Артемов"), ["Сергей Артемов,год 1900"])
+        self.assertEqual(self._find("Иоанн Петров"), ["Іоаннъ Петровъ,год 1910"])
+
+    def test_lookalike_dedup_and_raw_text_fold(self) -> None:
+        """h/b капсом и строчными — одна надпись; Jan и Ian — разные; исходный текст
+        реестра сворачивается так же, как сохранённая строка."""
+        from src.parser import clean_inscription_line, deduplicate_inscriptions, normalize_text
+
+        for mixed, caps in (
+            ("Ибраhимов Рустам,год 1950", "ИБРАHИМОВ РУСТАМ,год 1950"),
+            ("Марbя Петрова", "МАРBЯ ПЕТРОВА"),
+        ):
+            with self.subTest(line=mixed):
+                lines = [clean_inscription_line(mixed), clean_inscription_line(caps)]
+                # Остаётся строка, прочитанная по строчной букве, в любом порядке
+                self.assertEqual(deduplicate_inscriptions(lines), lines[:1])
+                self.assertEqual(deduplicate_inscriptions(lines[::-1]), lines[:1])
+        self.assertEqual(
+            deduplicate_inscriptions(["Jan Kowalski,год 1900", "Ian Kowalski,год 1900"]),
+            ["Jan Kowalski,год 1900", "Ian Kowalski,год 1900"],
+        )
+        raw = "ТУRNER Джон"
+        self.assertEqual(normalize_text(raw), normalize_text(clean_inscription_line(raw)))
+
+    def test_compare_key_ignores_lookalike_script(self) -> None:
+        """Строки, различающиеся только латинскими двойниками, — одна надпись."""
+        from src.parser import deduplicate_inscriptions, inscription_compare_key
+
+        self.assertEqual(inscription_compare_key("Марі*"), inscription_compare_key("Mapi*"))
+        self.assertEqual(
+            deduplicate_inscriptions(["Марі*,08.10.1882", "Mapi*,08.10.1882"]),
+            ["Марі*,08.10.1882"],
+        )
+        self.assertNotEqual(inscription_compare_key("Мари"), inscription_compare_key("Марина"))
+
+    def test_reimport_of_caps_line_with_lowercase_only_lookalike_is_stable(self) -> None:
+        """Строка капсом с «W» после повторного импорта не задваивается и не переписывается."""
+        path = self._write_json("dump_2025-01-01.json", ["РЕДАКОВ ІWАНН СИМЕWНОВИЧ"])
+        import_file(path, self.db_path)
+        for _ in range(2):
+            with sqlite3.connect(self.db_path) as conn:
+                conn.execute("DELETE FROM import_history")
+            self.assertEqual(import_file(path, self.db_path).plots_updated, 0)
+        self.assertEqual(self._stored_lines(), ["Редаков Іѡанн Симеѡнович"])
+
+    def test_reimport_repairs_caps_lookalikes_stored_by_old_version(self) -> None:
+        """0.2.2 хранила «ИВАHОВ» как «Иваhов», «ПЕTРОВ» как «Пеtров»: повторный импорт
+        той же или более новой выгрузки заменяет их исправленной строкой без дублей."""
+        for raw, stored_old, newer in (
+            ("ИВАHОВ ПЕТР,год 1900", "Иваhов Петр,год 1900", False),
+            ("ПЕTРОВ ИВАН,год 1900", "Пеtров Иван,год 1900", True),
+            ("ПЕTРОВ ИВАН,год 1900", "Пеtров Иван,год 1900", False),
+        ):
+            with self.subTest(raw=raw):
+                self.db_path.unlink(missing_ok=True)
+                import_file(self._write_json("dump_2025-01-01.json", [raw]), self.db_path)
+                expected = self._stored_lines()
+                conn = sqlite3.connect(self.db_path)
+                conn.execute("UPDATE persons SET raw_line = ?", (stored_old,))
+                conn.execute("DELETE FROM import_history")
+                conn.commit()
+                conn.close()
+                name = "dump_2026-01-01.json" if newer else "dump_2025-01-01.json"
+                import_file(self._write_json(name, [raw]), self.db_path)
+                self.assertEqual(self._stored_lines(), expected)
+
+    def _stored_lines(self) -> list[str]:
+        # Соединение закрывается явно: в Windows открытый файл базы нельзя удалить
+        conn = sqlite3.connect(self.db_path)
+        try:
+            return [
+                r[0]
+                for r in conn.execute(
+                    "SELECT raw_line FROM persons WHERE global_id = 9100001 ORDER BY id"
+                )
+            ]
+        finally:
+            conn.close()
+
+    def _simulate_space_duplicate(self) -> None:
+        """Так база версии 0.2.2 хранила одну надпись дважды, с разницей в пробелах."""
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "UPDATE persons SET raw_line = 'Кокорин Андрей  Васильевич,год 1950' "
+            "WHERE raw_line LIKE 'Кокорин Андрей Петрович%'"
+        )
+        conn.execute("INSERT INTO persons_fts(persons_fts) VALUES ('rebuild')")
+        conn.execute("INSERT INTO persons_trigram(persons_trigram) VALUES ('rebuild')")
+        conn.commit()
+        conn.close()
+
+    def test_reimport_removes_space_duplicates_when_stored_lines_are_kept(self) -> None:
+        """Дубли из-за пробелов убираются и тогда, когда надписи участка берутся из базы."""
+        lines = ["Кокорин Андрей Васильевич,год 1950", "Кокорин Андрей Петрович,год 1951"]
+        for older_name, older_lines in (
+            ("dump_2024-01-01.json", ["Другой Человек"]),  # выгрузка старше базы
+            ("dump_2026-01-01.json", []),  # выгрузка новее, но без надписей участка
+        ):
+            with self.subTest(source=older_name):
+                self.db_path.unlink(missing_ok=True)
+                import_file(self._write_json("dump_2025-01-01.json", lines), self.db_path)
+                self._simulate_space_duplicate()
+                stats = import_file(self._write_json(older_name, older_lines), self.db_path)
+                self.assertEqual(stats.plots_updated, 1)
+                self.assertEqual(self._stored_lines(), ["Кокорин Андрей Васильевич,год 1950"])
+                self.assertEqual(
+                    self._find("Кокорин Андрей Васильевич"), ["Кокорин Андрей Васильевич,год 1950"]
+                )
+                # Повторный импорт той же выгрузки больше ничего не меняет
+                conn = sqlite3.connect(self.db_path)
+                conn.execute("DELETE FROM import_history")
+                conn.commit()
+                conn.close()
+                stats = import_file(self._write_json(older_name, older_lines), self.db_path)
+                self.assertEqual(stats.plots_updated, 0)
+
+
+
+class NameVariantsAndStarsTest(unittest.TestCase):
+    """Формы имени (церковные, все) и «*» на месте нечитаемых букв."""
+
+    LINES = [
+        "Петров Іаковъ Іоанновичъ,год 1900",
+        "Карт*ва Раиса Дмитриевна",
+        "Р*даков Іоанн Симеонович,13.09.1907",
+        "Ванина *и*а Алексеевна",
+        "Иоаннов Петр",
+        "Сидоров Георгий Павлович",
+        "Мельников Осип Иосифович",
+        "Зотова Оксана Егоровна",
+        "Сидорова Мария Егоровна",
+        "Ершов Александр Петрович",
+        "Ершов Петр Сергеевич",
+        "Ершова Марьяна Петровна",
+        "Ершов Иоанникий Петрович",
+        "Егоров А***",
+        "Антонова А***Алексеевна",
+        "Козлова Устинья Петровна",
+        "Зотов Даниил Юрьевич",
+        "Зотова Параскева Георгиевна",
+        "Морозова Федосья Ивановна",
+        "Морозов В*В*",
+        "МОРОЗОВА А*И*",
+        "Морозова Феодосья Павловна",
+        "Морозов Федосей Иванович",
+        "Морозов Феодосий Петрович",
+        "Петров Иван Феодосьевич",
+        "Козлов Иустин Петрович",
+        "Козлов Петр Устинович",
+        "Егоров А*ексей",
+        "Колтовской Георгий Митрофанович",
+        "Курбангалеева Марьям Мухамеджан к*з*",
+        "К*а Анна Константиновна",
+        "Петрова Анна Федосьевна",
+        "* Ксения Ивановна",
+        "*-Шаповалова Анна",
+    ]
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp_dir.name)
+        self.db_path = self.root / "names.db"
+        self.src = self.root / "dump_2025-01-01.json"
+        self.src.write_text(
+            json.dumps(
+                [
+                    {
+                        "global_id": 9200001 + i,
+                        "Cemetery": "Введенское",
+                        "PlaceNumber": f"ЗИ/005/1/{i}",
+                        "GraveType": "гробом в землю",
+                        "HasTombstone": "да",
+                        "Inscription": [{"Inscription": line}],
+                    }
+                    for i, line in enumerate(self.LINES)
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        import_file(self.src, self.db_path)
+
+    def tearDown(self) -> None:
+        self.tmp_dir.cleanup()
+
+    def _find(self, fio: str, names: str = "church", mode: str = "prefix_default") -> list[str]:
+        res = search_plots(
+            self.db_path,
+            SearchQuery(person1=PersonFilter(fio=fio, search_mode=mode, name_variants=names)),
+        )
+        return [p.raw_line for r in res.results for p in r.persons if p.matched_p1]
+
+    def test_church_name_forms(self) -> None:
+        """Иван = Иоанн, Яков = Иаков для имени и отчества; режим «как написано» их не смешивает."""
+        line = "Петров Іаковъ Іоанновичъ,год 1900"
+        self.assertEqual(self._find("Петров Яков Иванович"), [line])
+        self.assertEqual(self._find("Петров Иванович"), [line])
+        self.assertEqual(self._find("Петров Яков Иванович", names="exact"), [])
+        self.assertEqual(self._find("Петров Иаков Иоаннович", names="exact"), [line])
+        self.assertEqual(self._find("Яков Иванович", mode="prefix_no_surname"), [line])
+        # Фамилии не расширяются, слова в кавычках — тоже
+        self.assertEqual(self._find("Иванов Петр"), [])
+        self.assertEqual(self._find('Петров "Яков"'), [])
+
+    def test_initial_and_star_word_break(self) -> None:
+        """«А.» находит «А***»; «А***Алексеевна» — два слова для поиска."""
+        self.assertEqual(self._find("Егоров А."), ["Егоров А***"])
+        self.assertEqual(self._find("Антонова Алексеевна"), ["Антонова А***Алексеевна"])
+        self.assertIn(
+            "Антонова А***Алексеевна", self._find("Алексеевна", mode="prefix_no_surname")
+        )
+        # Вставленная строка надписи делится на слова так же и находит сама себя
+        self.assertEqual(self._find("Антонова А***Алексеевна"), ["Антонова А***Алексеевна"])
+        self.assertEqual(self._find("Морозов В*В*"), ["Морозов В*В*"])
+        self.assertEqual(self._find("Морозов В. В."), ["Морозов В*В*"])
+        # Регистр и латиница в запросе не мешают: строчными, КАПСОМ, с латинской «A»
+        for query in (
+            "антонова а***алексеевна",
+            "АНТОНОВА А***АЛЕКСЕЕВНА",
+            "Антонова A***Алексеевна",
+        ):
+            for mode in ("prefix_default", "prefix_no_surname"):
+                self.assertEqual(
+                    self._find(query, mode=mode), ["Антонова А***Алексеевна"], (query, mode)
+                )
+        self.assertEqual(self._find("морозов в*в*"), ["Морозов В*В*"])
+        self.assertEqual(self._find("морозова а*и*"), ["Морозова А*И*"])
+        # Слово со звёздочками внутри и в начале находит само себя, а не только маску
+        self.assertEqual(self._find("Ванина *и*а Алексеевна"), ["Ванина *и*а Алексеевна"])
+        # Инициалы через звёздочки в строке КАПСОМ сохраняют регистр и делятся
+        self.assertEqual(self._find("Морозова А. И."), ["Морозова А*И*"])
+        # Маска, которой нет в индексе целиком, не делится вслепую: окончание отсекается
+        self.assertEqual(self._find("К*лтовский"), ["Колтовской Георгий Митрофанович"])
+        # «к*з*» — слово данных, а не инициалы: вставленная строка находит сама себя
+        line = "Курбангалеева Марьям Мухамеджан к*з*"
+        for query in (line, line.lower(), line.upper()):
+            self.assertEqual(self._find(query, mode="prefix_no_surname"), [line], query)
+        # «К*А» в строке КАПСОМ — слово с пропуском, а не инициалы
+        self.assertEqual(self._find("К*А АННА КОНСТАНТИНОВНА"), ["К*а Анна Константиновна"])
+        # Одиночная «*» на месте слова — любое слово, а не нечитаемое слово данных
+        self.assertEqual(
+            self._find("Ершов * Петрович"),
+            ["Ершов Александр Петрович", "Ершов Иоанникий Петрович"],
+        )
+        # Инициалы через звёздочки не разрывают оператор «|»: одна позиция, две альтернативы
+        self.assertEqual(
+            [[a.text for a in pos] for pos in _tokenize_fio_query("в*в*|петров")],
+            [["в*в*", "петров"]],
+        )
+        # «*» на месте фамилии не сдвигает имя и отчество в чужие колонки
+        self.assertEqual(self._find("* Ксения Ивановна"), ["* Ксения Ивановна"])
+        self.assertEqual(self._find("*. Ксения Ивановна"), ["* Ксения Ивановна"])
+        # Слово со звёздочкой в начале и дефисом находит само себя
+        self.assertEqual(self._find("*-Шаповалова Анна"), ["*-Шаповалова Анна"])
+        # «А.» — только имя из одной читаемой буквы, не «А*ексей»
+        self.assertEqual(self._find("Егоров А."), ["Егоров А***"])
+
+    def test_split_star_words(self) -> None:
+        """Делятся только слова, слитые звёздочками после буквы, и инициалы через звёздочки."""
+        cases = {
+            "Антонова А***Алексеевна": "Антонова А*** Алексеевна",
+            "Морозов В*В*": "Морозов В* В*",
+            "*Тополянская София": "*Тополянская София",
+            "***Ександр ***сильевич": "***Ександр ***сильевич",
+            "Мач**кова Анна": "Мач**кова Анна",
+            "Ванина *и*а Алексеевна": "Ванина *и*а Алексеевна",
+            "Л*в Петров": "Л*в Петров",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(split_star_words(raw), expected, raw)
+
+    def test_full_female_forms(self) -> None:
+        """Иустина = Устина = Устинья = Устиния."""
+        self.assertEqual(self._find("Козлова Иустина"), ["Козлова Устинья Петровна"])
+        self.assertEqual(self._find("Козлова Устиния"), ["Козлова Устинья Петровна"])
+        fedosya = ["Морозова Федосья Ивановна", "Морозова Феодосья Павловна"]
+        for name in ("Федосья", "Федосия", "Феодосия", "Феодосья"):
+            self.assertEqual(sorted(self._find(f"Морозова {name}")), fedosya, name)
+        # Мужское имя и отчества — отдельно от женских форм
+        self.assertEqual(
+            sorted(self._find("Морозов Федосий")),
+            ["Морозов Федосей Иванович", "Морозов Феодосий Петрович"],
+        )
+        self.assertEqual(self._find("Петров Иван Федосеевич"), ["Петров Иван Феодосьевич"])
+        self.assertEqual(self._find("Петрова Анна Феодосиевна"), ["Петрова Анна Федосьевна"])
+        # Женские Иустина/Устина не находят мужское Иустин и отчество Устинович
+        for name in ("Иустина", "Устина"):
+            self.assertEqual(self._find(f"Козлов {name}"), ["Козлова Устинья Петровна"], name)
+
+    def test_substituted_forms_are_whole_words(self) -> None:
+        """Подставленная форма не ищется по началу и без окончания: только целое слово."""
+        self.assertEqual(self._find("Ершов Алексей Петрович"), [])
+        self.assertEqual(self._find("Ершов Сергей"), [])
+        self.assertEqual(self._find("Ершова Мария Петровна"), [])
+        self.assertEqual(self._find("Ершов Иван Петрович"), [])
+        # Само слово запроса по-прежнему ищется по началу
+        self.assertEqual(self._find("Ершов Иоанн"), ["Ершов Иоанникий Петрович"])
+
+    def test_all_name_forms(self) -> None:
+        """«Все формы» добавляют Георгий = Егор = Юрий и Иосиф = Осип; «церковные» — нет."""
+        line = "Сидоров Георгий Павлович"
+        self.assertEqual(self._find("Сидоров Юрий"), [])
+        self.assertEqual(self._find("Сидоров Юрий", names="all"), [line])
+        self.assertEqual(self._find("Сидоров Егор Павлович", names="all"), [line])
+        # Подставленное «Егор» — точное слово: отчество «Егоровна» не находится
+        self.assertEqual(self._find("Сидоров Георгий", names="all"), [line])
+        osip = "Мельников Осип Иосифович"
+        self.assertEqual(self._find("Мельников Иосиф Осипович"), [])
+        self.assertEqual(self._find("Мельников Иосиф Осипович", names="all"), [osip])
+        # У форм с разным окончанием (Ксени-я / Оксан-а, Георги-й / Егор) оно заменяется,
+        # в отчествах — и соединитель (Георги-евна / Егор-овна, Юрь-евич)
+        oksana = "Зотова Оксана Егоровна"
+        self.assertEqual(self._find("Зотова Ксения Георгиевна", names="all"), [oksana])
+        self.assertEqual(self._find("Зотова Ксения Юрьевна", names="all"), [oksana])
+        self.assertEqual(self._find("Зотова Ксения Георгиевна"), [])
+        daniil = "Зотов Даниил Юрьевич"
+        self.assertEqual(self._find("Зотов Данила Георгиевич", names="all"), [daniil])
+        self.assertEqual(self._find("Зотов Данила Егорович", names="all"), [daniil])
+        paraskeva = "Зотова Параскева Георгиевна"
+        self.assertEqual(self._find("Зотова Прасковья Егоровна", names="all"), [paraskeva])
+        self.assertEqual(self._find("Зотова Прасковья Юрьевна", names="all"), [paraskeva])
+
+    def test_asterisk_in_data_matches_any_letters(self) -> None:
+        """«*» в данных — любые буквы; слово сравнивается целиком, с мужской и женской формой."""
+        kartova = "Карт*ва Раиса Дмитриевна"
+        self.assertEqual(self._find("Картова Раиса"), [kartova])
+        self.assertEqual(self._find("Картов"), [kartova])
+        self.assertEqual(self._find("Карт"), [kartova])
+        self.assertEqual(self._find("Картошкин"), [])
+        self.assertEqual(self._find("Карто"), [])
+        # Поля ФИО больше не режутся по «*»: отчество на своём месте
+        self.assertEqual(self._find("Ванина Алексеевна"), ["Ванина *и*а Алексеевна"])
+        # Две известные буквы из пяти — слишком мало, чтобы считать «*и*а» Ириной
+        self.assertEqual(self._find("Ванина Ирина"), [])
+        radakov = "Р*даков Іоанн Симеонович,13.09.1907"
+        self.assertEqual(self._find("Радаков Иван Симеонович"), [radakov])
+        self.assertEqual(self._find("Р*даков"), [radakov])
+        self.assertEqual(self._find("Р?даков"), [radakov])
+        self.assertEqual(self._find('"Радаков"'), [radakov])
+        self.assertEqual(self._find("Радаков$"), [radakov])
+
+    def test_old_database_is_upgraded(self) -> None:
+        """Индекс старой версии перестраивается при открытии, поля ФИО — повторным импортом."""
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DROP TABLE persons_vocab")
+        conn.execute("DROP TABLE persons_fts")
+        conn.execute(
+            "CREATE VIRTUAL TABLE persons_fts USING fts5(surname, firstname, patronymic, "
+            "fio_norm, content='persons', content_rowid='id', "
+            "tokenize='unicode61 remove_diacritics 2')"
+        )
+        conn.execute("CREATE VIRTUAL TABLE persons_vocab USING fts5vocab(persons_fts, 'row')")
+        # Так версия 0.2.2 записывала «Карт*ва Раиса Дмитриевна»
+        conn.execute(
+            "UPDATE persons SET surname = 'карт', firstname = 'ва', patronymic = 'раиса' "
+            "WHERE raw_line LIKE 'Карт*%'"
+        )
+        conn.execute("INSERT INTO persons_fts(persons_fts) VALUES ('rebuild')")
+        conn.execute("DELETE FROM star_terms")
+        conn.execute("DELETE FROM import_history")
+        conn.commit()
+        conn.close()
+        self.assertEqual(self._find("Картова Раиса"), [])
+
+        ensure_db_initialized(self.db_path)
+        conn = sqlite3.connect(self.db_path)
+        fts_sql = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'persons_fts'").fetchone()[0]
+        conn.close()
+        self.assertIn("tokenchars", fts_sql)
+        self.assertEqual(self._find("Р*даков"), ["Р*даков Іоанн Симеонович,13.09.1907"])
+
+        stats = import_file(self.src, self.db_path)
+        self.assertEqual(stats.plots_updated, 1)
+        self.assertEqual(self._find("Картова Раиса"), ["Карт*ва Раиса Дмитриевна"])
+
+    def test_web_api_names_param(self) -> None:
+        """Параметр names1 передаётся из URL в поиск."""
+        from src.web_app import parse_search_query_from_qs
+
+        q = parse_search_query_from_qs({"fio1": ["Петров Яков"], "names1": ["exact"]})
+        self.assertEqual(q.person1.name_variants, "exact")
+        self.assertEqual(parse_search_query_from_qs({"fio1": ["x"]}).person1.name_variants, "church")
+        for bad in ("CHURCH", "foo", ""):
+            q = parse_search_query_from_qs(
+                {"fio1": ["x"], "fio2": ["y"], "names1": [bad], "names2": [bad]}
+            )
+            self.assertEqual(q.person1.name_variants, "church")
+            self.assertEqual(q.person2.name_variants, "church")
+        q = parse_search_query_from_qs({"fio1": ["x"], "names1": ["All"]})
+        self.assertEqual(q.person1.name_variants, "all")
+
+    def test_read_only_old_database_opens(self) -> None:
+        """База старой версии только для чтения открывается без обновления схемы."""
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DROP TABLE star_terms")
+        conn.commit()
+        conn.close()
+        self.db_path.chmod(0o444)
+        try:
+            with self.assertLogs("src.db", level="WARNING"):
+                ensure_db_initialized(self.db_path)
+            self.assertEqual(self._find("Петров Яков Иванович"), ["Петров Іаковъ Іоанновичъ,год 1900"])
+            self.assertEqual(self._find("Радаков"), [])
+        finally:
+            self.db_path.chmod(0o644)
+
+    def test_initial_on_old_tokenizer_is_not_broadened(self) -> None:
+        """В базе со старым токенизатором (без «*» в словах) «А.» не ищется по началу слова."""
+        conn = sqlite3.connect(self.db_path)
+        conn.executescript(
+            """DROP TABLE persons_vocab; DROP TABLE persons_fts;
+            CREATE VIRTUAL TABLE persons_fts USING fts5(
+                surname, firstname, patronymic, fio_norm,
+                content='persons', content_rowid='id',
+                tokenize="unicode61 remove_diacritics 2");
+            CREATE VIRTUAL TABLE persons_vocab USING fts5vocab(persons_fts, 'row');
+            INSERT INTO persons_fts(persons_fts) VALUES('rebuild');"""
+        )
+        conn.commit()
+        conn.close()
+        self.db_path.chmod(0o444)
+        try:
+            self.assertEqual(self._find("Ершов А."), [])
+            self.assertEqual(self._find("Ершов Александр"), ["Ершов Александр Петрович"])
+        finally:
+            self.db_path.chmod(0o644)
 
 
 if __name__ == "__main__":

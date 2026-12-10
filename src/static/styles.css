@@ -232,9 +232,12 @@ header {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 999px;
+  min-height: 22px;
+  max-width: 100%;
+  padding: 2px 8px;
+  line-height: 1.25;
+  text-align: left;
+  border-radius: 11px;
   border: 1px solid var(--border);
   background: var(--muted);
   color: var(--muted-fg);
@@ -312,6 +315,20 @@ select:focus {
 }
 .modes-group.open {
   display: flex;
+}
+.modes-subtitle {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted-fg);
+  margin-top: 6px;
+}
+.modes-note {
+  font-size: 11.5px;
+  color: var(--muted-fg);
+}
+.modes-group label:has(input:disabled) {
+  opacity: 0.5;
+  cursor: default;
 }
 .modes-group label {
   display: flex;

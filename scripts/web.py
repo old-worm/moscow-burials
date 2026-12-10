@@ -26,6 +26,7 @@ from src.diag import (
     setup_app_logging,
     show_fatal_error_dialog,
 )
+from src.importer import migrate_auto_zip_names
 from src.web_app import create_http_server
 
 logger = logging.getLogger(__name__)
@@ -267,6 +268,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         ensure_db_initialized(db_path)
+        migrate_auto_zip_names(input_dir, db_path)
 
         try:
             server = create_http_server(

@@ -41,7 +41,7 @@ from src.importer import (
 from src.map_data import load_cemetery_geometry
 from src.models import PersonFilter, SearchQuery
 from src.parser import format_display_inscription
-from src.search import get_db_meta, search_plots
+from src.search import NAME_VARIANT_LEVELS, get_db_meta, search_plots
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +119,20 @@ def _load_static_bytes(relative_path: str) -> bytes | None:
     return data
 
 
+def _names_param(qs: dict[str, list[str]], *names: str) -> str:
+    """Уровень форм имени из запроса; неизвестное значение — уровень по умолчанию.
+
+    Args:
+        qs: Разобранная строка запроса.
+        *names: Имена параметра по приоритету.
+
+    Returns:
+        Значение из NAME_VARIANT_LEVELS ('church', если параметра нет или он неверный).
+    """
+    value = _first_param(qs, *names).strip().lower()
+    return value if value in NAME_VARIANT_LEVELS else "church"
+
+
 def _first_param(qs: dict[str, list[str]], *names: str) -> str:
     """Возвращает первое непустое строковое значение из query-параметров.
 
@@ -173,6 +187,7 @@ def parse_search_query_from_qs(qs: dict[str, list[str]]) -> SearchQuery:
     p1 = PersonFilter(
         fio=_first_param(qs, "fio1", "fio"),
         search_mode=_first_param(qs, "mode1", "mode") or "prefix_default",
+        name_variants=_names_param(qs, "names1", "names"),
         birth_exact=_first_param(qs, "birth1_exact", "birth_exact") or None,
         birth_from=_int_param(qs, "birth1_from", "birth_from"),
         birth_to=_int_param(qs, "birth1_to", "birth_to"),
@@ -184,6 +199,7 @@ def parse_search_query_from_qs(qs: dict[str, list[str]]) -> SearchQuery:
     p2 = PersonFilter(
         fio=_first_param(qs, "fio2"),
         search_mode=_first_param(qs, "mode2") or "prefix_default",
+        name_variants=_names_param(qs, "names2"),
         birth_exact=_first_param(qs, "birth2_exact") or None,
         birth_from=_int_param(qs, "birth2_from"),
         birth_to=_int_param(qs, "birth2_to"),

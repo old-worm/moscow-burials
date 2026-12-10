@@ -147,32 +147,47 @@ function setView(mode) {
   }
 }
 
-function getRadioValue(name) {
+const DEFAULT_NAMES_MODE = "church";
+
+function getRadioValue(name, fallback = "prefix_default") {
   const el = document.querySelector(`input[name="${name}"]:checked`);
-  return el ? el.value : "prefix_default";
+  return el ? el.value : fallback;
 }
 
 function updateModeToggleLabel(idx) {
   const btn = document.getElementById(`modeToggleBtn${idx}`);
   if (!btn) return;
   const val = getRadioValue(`mode${idx}`);
-  if (val === "prefix_no_surname") {
-    btn.textContent = "Без фамилии ▾";
-    btn.classList.add("non-default");
-  } else if (val === "substring") {
-    btn.textContent = "В середине слов ▾";
-    btn.classList.add("non-default");
-  } else {
-    btn.textContent = "Обычный поиск ▾";
-    btn.classList.remove("non-default");
-  }
+  const names = getRadioValue(`names${idx}`, DEFAULT_NAMES_MODE);
+  // В режиме «В середине слов» формы имени не учитываются: выбор недоступен
+  const namesApply = val !== "substring";
+  document.querySelectorAll(`input[name="names${idx}"]`).forEach(radio => {
+    radio.disabled = !namesApply;
+  });
+  const namesNote = document.getElementById(`namesNote${idx}`);
+  if (namesNote) namesNote.hidden = namesApply;
+  let label = "Обычный поиск";
+  if (val === "prefix_no_surname") label = "Без фамилии";
+  else if (val === "substring") label = "В середине слов";
+  const namesNonDefault = namesApply && names !== DEFAULT_NAMES_MODE;
+  if (namesNonDefault && names === "exact") label += " · как написано";
+  else if (namesNonDefault && names === "all") label += " · все формы";
+  btn.textContent = `${label} ▾`;
+  btn.classList.toggle("non-default", val !== "prefix_default" || namesNonDefault);
 }
 
+// Кнопка «Назад» возвращает отмеченные переключатели без события change: подпись
+// режима и доступность форм имени пересчитываются после восстановления страницы
+window.addEventListener("pageshow", () => {
+  updateModeToggleLabel(1);
+  updateModeToggleLabel(2);
+});
+
 function setRadioValue(name, val) {
-  const el = document.querySelector(`input[name="${name}"][value="${val}"]`);
+  const el = document.querySelector(`input[name="${name}"][value="${CSS.escape(String(val))}"]`);
   if (el) el.checked = true;
-  if (name === "mode1") updateModeToggleLabel(1);
-  if (name === "mode2") updateModeToggleLabel(2);
+  if (name === "mode1" || name === "names1") updateModeToggleLabel(1);
+  if (name === "mode2" || name === "names2") updateModeToggleLabel(2);
 }
 
 function escapeHtml(str) {
@@ -839,6 +854,10 @@ function collectParams(offsetVal) {
   if (m1 !== "prefix_default") params.set("mode1", m1);
   const m2 = getRadioValue("mode2");
   if (m2 !== "prefix_default") params.set("mode2", m2);
+  for (const idx of [1, 2]) {
+    const names = getRadioValue(`names${idx}`, DEFAULT_NAMES_MODE);
+    if (names !== DEFAULT_NAMES_MODE) params.set(`names${idx}`, names);
+  }
   params.set("limit", String(PAGE_LIMIT));
   if (offsetVal > 0) params.set("offset", String(offsetVal));
   return params;
@@ -870,6 +889,8 @@ function restoreFormFromUrl() {
   });
   if (qs.has("mode1")) setRadioValue("mode1", qs.get("mode1"));
   if (qs.has("mode2")) setRadioValue("mode2", qs.get("mode2"));
+  if (qs.has("names1")) setRadioValue("names1", qs.get("names1").trim().toLowerCase());
+  if (qs.has("names2")) setRadioValue("names2", qs.get("names2").trim().toLowerCase());
   const initOffset = parseInt(qs.get("offset") || "0", 10) || 0;
   return { hasFilter, initOffset };
 }
@@ -1044,7 +1065,7 @@ function renderResults(data) {
 
         const fioCls = "person-fio" + (fioDisplay ? "" : " empty-fio") + (datesDisplay ? "" : " full-width");
         const fioHtml = `<span class="${fioCls}">${escapeHtml(fioText)}</span>`;
-        // Возраст показывается при наведении через CSS (::after из data-age) и не копируется.
+        // Возраст показывается при наведении через CSS (::before из data-age) и не копируется.
         const ageAttr = p.age_display ? ` data-age="${escapeHtml(p.age_display)}"` : "";
         const datesHtml = datesDisplay
           ? ` <span class="person-dates"${ageAttr}>${escapeHtml(datesDisplay)}</span>`
@@ -1180,7 +1201,7 @@ document.querySelectorAll(".icon-help-btn[data-help-target]").forEach(btn => {
       modeBtn.classList.toggle("active", isOpen);
     });
   }
-  document.querySelectorAll(`input[name="mode${idx}"]`).forEach(radio => {
+  document.querySelectorAll(`input[name="mode${idx}"], input[name="names${idx}"]`).forEach(radio => {
     radio.addEventListener("change", () => updateModeToggleLabel(idx));
   });
   const resetPBtn = document.getElementById(`resetP${idx}Btn`);
@@ -1190,6 +1211,7 @@ document.querySelectorAll(".icon-help-btn[data-help-target]").forEach(btn => {
       document.getElementById(`birth${idx}_exact`).value = "";
       document.getElementById(`death${idx}_exact`).value = "";
       setRadioValue(`mode${idx}`, "prefix_default");
+      setRadioValue(`names${idx}`, DEFAULT_NAMES_MODE);
       validateSingleDateInput(`birth${idx}_exact`);
       validateSingleDateInput(`death${idx}_exact`);
     });

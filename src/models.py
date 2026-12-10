@@ -109,6 +109,9 @@ class PersonFilter:
             точку '.' для инициалов, '$' для конца слова, '|' для альтернатив,
             '*' и '?' для масок, '~' для 0 или 1 любого символа).
         search_mode: Режим поиска ('prefix_default', 'prefix_no_surname', 'substring').
+        name_variants: Формы имени и отчества ('exact' — как написано, 'church' —
+            церковные и гражданские формы одного имени: Иоанн = Иван, Наталия = Наталья;
+            'all' — ещё и исторически родственные: Георгий = Егор = Юрий).
         birth_exact: Точный год ('1954'), месяц и год ('03.1954'), дата рождения ('16.03.1954')
             или диапазон дат через дефис ('1900-16.03.1954', '1900-', '-1954').
         birth_from: Год рождения «с» (включительно).
@@ -121,6 +124,7 @@ class PersonFilter:
 
     fio: str = ""
     search_mode: str = "prefix_default"
+    name_variants: str = "church"
     birth_exact: str | None = None
     birth_from: int | None = None
     birth_to: int | None = None

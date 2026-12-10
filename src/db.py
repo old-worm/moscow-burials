@@ -84,10 +84,16 @@ CREATE INDEX IF NOT EXISTS idx_persons_global_id
 CREATE VIRTUAL TABLE IF NOT EXISTS persons_fts USING fts5(
     surname, firstname, patronymic, fio_norm,
     content='persons', content_rowid='id',
-    tokenize='unicode61 remove_diacritics 2'
+    tokenize="unicode61 remove_diacritics 2 tokenchars '*'"
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS persons_vocab USING fts5vocab(persons_fts, 'row');
+
+-- Слова со звёздочкой на месте нечитаемых букв («р*даков»), в которых не меньше двух
+-- букв: поиск сравнивает с ними слова запроса (заполняет refresh_star_terms ниже).
+CREATE TABLE IF NOT EXISTS star_terms (
+    term TEXT PRIMARY KEY
+) WITHOUT ROWID;
 
 CREATE VIRTUAL TABLE IF NOT EXISTS persons_trigram USING fts5(
     fio_norm,
@@ -95,6 +101,41 @@ CREATE VIRTUAL TABLE IF NOT EXISTS persons_trigram USING fts5(
     tokenize='trigram'
 );
 """
+
+
+# Звёздочка в реестре заменяет нечитаемые буквы и считается частью слова
+# («Р*даков» — одно слово), иначе индекс резал бы его на «р» и «даков».
+FTS_TOKENIZER_MARK = "tokenchars '*'"
+_PERSONS_FTS_DDL = (
+    """CREATE VIRTUAL TABLE persons_fts USING fts5(
+    surname, firstname, patronymic, fio_norm,
+    content='persons', content_rowid='id',
+    tokenize="unicode61 remove_diacritics 2 tokenchars '*'"
+)""",
+    "CREATE VIRTUAL TABLE persons_vocab USING fts5vocab(persons_fts, 'row')",
+)
+STAR_TERM_MIN_LETTERS = 2
+
+
+def refresh_star_terms(conn: sqlite3.Connection) -> None:
+    """Заполняет star_terms словами индекса, в которых есть «*» и не меньше двух букв.
+
+    Слова только из звёздочек или с одной буквой («*», «**а») совпадали бы почти с любым
+    запросом, поэтому в таблицу не попадают.
+
+    Args:
+        conn: Открытое соединение с базой данных SQLite.
+    """
+    conn.execute("DELETE FROM star_terms")
+    rows = conn.execute("SELECT term FROM persons_vocab WHERE term GLOB ?", ("*[*]*",))
+    conn.executemany(
+        "INSERT OR IGNORE INTO star_terms(term) VALUES (?)",
+        (
+            (term,)
+            for (term,) in rows
+            if sum(ch.isalpha() for ch in term) >= STAR_TERM_MIN_LETTERS
+        ),
+    )
 
 
 def _ensure_migrations(conn: sqlite3.Connection) -> None:
@@ -115,9 +156,32 @@ def _ensure_migrations(conn: sqlite3.Connection) -> None:
             "ALTER TABLE import_history ADD COLUMN persons_seen INTEGER NOT NULL DEFAULT 0;"
         )
 
+    # До версии 0.2.3 индекс резал слова по «*»: пересоздаётся один раз
+    fts_sql = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'persons_fts'"
+    ).fetchone()
+    if fts_sql and FTS_TOKENIZER_MARK not in fts_sql[0]:
+        logger.info("Перестроение индекса по словам под слова со звёздочкой (один раз)...")
+        # Одной транзакцией: если прервать, останется старый индекс и миграция повторится
+        if not conn.in_transaction:
+            conn.execute("BEGIN")
+        conn.execute("DROP TABLE IF EXISTS persons_vocab")
+        conn.execute("DROP TABLE persons_fts")
+        for ddl in _PERSONS_FTS_DDL:
+            conn.execute(ddl)
+        conn.execute("INSERT INTO persons_fts(persons_fts) VALUES('rebuild')")
+        refresh_star_terms(conn)
+        conn.commit()
+        logger.info("Индекс по словам перестроен.")
+
 
 def ensure_db_initialized(db_path: str | Path) -> None:
     """Создаёт файл базы данных и таблицы схемы, если база ещё не инициализирована.
+
+    Базу только для чтения (например, файл с правами 0444 от старой версии) обновить
+    нельзя: она открывается как есть, с предупреждением в журнале. Поиск по ней
+    работает без новых возможностей (слова со «*», свёртка сохранённых полей), если
+    SQLite может её читать: базе в режиме WAL в папке только для чтения это не удаётся.
 
     Args:
         db_path: Путь к файлу базы данных SQLite.
@@ -129,6 +193,15 @@ def ensure_db_initialized(db_path: str | Path) -> None:
         conn.executescript(SCHEMA_SQL)
         _ensure_migrations(conn)
         conn.commit()
+    except sqlite3.OperationalError as exc:
+        if conn.in_transaction:
+            conn.rollback()
+        if path.is_file() and "readonly" in str(exc).lower().replace(" ", ""):
+            logger.warning(
+                "База %s доступна только для чтения, схема не обновлена: %s", path, exc
+            )
+            return
+        raise
     finally:
         conn.close()
 
@@ -214,6 +287,7 @@ def rebuild_fts_indexes(
         if on_step is not None:
             on_step(idx, total, label)
         conn.execute(f"INSERT INTO {table}({table}) VALUES('rebuild');")
+    refresh_star_terms(conn)
 
 
 def migrate_legacy_db_file(db_path: str | Path) -> Path:
@@ -287,6 +361,7 @@ def clear_db(db_path: str | Path) -> None:
                 DELETE FROM plots;
                 DELETE FROM cemeteries;
                 DELETE FROM import_history;
+                DELETE FROM star_terms;
                 INSERT INTO persons_fts(persons_fts) VALUES('rebuild');
                 INSERT INTO persons_trigram(persons_trigram) VALUES('rebuild');
                 """)

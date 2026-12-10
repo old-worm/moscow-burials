@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import calendar
 import datetime
+import functools
 import json
 import math
 import re
 from typing import Any
+import unicodedata
 
 from src.models import ParsedPerson
 
@@ -16,7 +18,8 @@ DATE_TOKEN_RE = re.compile(
 )
 YEAR_TOKEN_RE = re.compile(r"^год\s*(\d{4})$")
 FULL_DATE_RE = re.compile(r"^\d{2}\.\d{2}\.(\d{4})$")
-WORD_RE = re.compile(r"[а-яa-z0-9]+(?:-[а-яa-z0-9]+)*")
+# Слово ФИО; «*» в реестре заменяет нечитаемые буквы и входит в слово («р*даков»)
+WORD_RE = re.compile(r"[а-яa-z0-9*]+(?:-[а-яa-z0-9*]+)*")
 WHITESPACE_RE = re.compile(r"\s+")
 
 COLUMBARIUM_PREFIXES = frozenset({"КО", "КСФ", "КЗ", "К"})
@@ -37,8 +40,295 @@ GRAVE_TYPE_LABELS: dict[int, str] = {
 }
 
 
+SPACES_RE = re.compile(r" {2,}")
+LATIN_LETTER_RE = re.compile(r"[A-Za-z]")
+# Слово из букв любого алфавита (для поиска слов, где латиница смешана с кириллицей);
+# «*» в реестре заменяет нечитаемую букву, поэтому «Ш*мсен*nар» — одно слово
+LETTERS_WORD_RE = re.compile(r"[^\W\d_]+(?:\*+[^\W\d_]+)*")
+# Буквы-двойники для слов, где смешаны латиница и кириллица (fix_mixed_script_words).
+# Латинские -> кириллические: «Cергей», «Артeмов», «Василiй» (i вместо дореформенной
+# «і»), «Jоаннъ» (J вместо «І»), «Ибраhим» (h вместо татарской и азербайджанской «һ»),
+# «Симеwнович» (w вместо церковнославянской «ѡ»), «Марbя» (b вместо «ь»).
+# Строчные t и m на кириллические не похожи, но внутри русского слова («Пеtров»,
+# «Маmонтов») это те же Т и М, набранные латиницей: слова с латинским большинством
+# («Tomas» с русской «о») по-прежнему переводятся в латиницу.
+LATIN_LOOKALIKES = "aceopxykijhwbtmACEOPXYKIJBHMT"
+LATIN_TO_CYRILLIC = str.maketrans(
+    LATIN_LOOKALIKES,
+    # і, і, һ, ѡ / І, І
+    "асеорхук\u0456\u0456\u04bb\u0461ьтмАСЕОРХУК\u0406\u0406ВНМТ",
+)
+# Кириллические -> латинские, для иностранных слов с вкраплением кириллицы:
+# «Koggе», «Walenсina», «Viгgilio» (русская «г» вместо r).
+CYRILLIC_LOOKALIKES = "асеорхук\u0456гАВСЕНКМОРТХ\u0406"
+CYRILLIC_TO_LATIN = str.maketrans(CYRILLIC_LOOKALIKES, "aceopxykirABCEHKMOPTXI")
+# Отдельная латинская буква среди кириллицы — инициал или предлог («Строковская E М»,
+# «Грязнов А. C.», «c женой»). I и J не трогаются (римские цифры: «МЗГИ -73 882 - I»),
+# b, h, w — тоже: как отдельные буквы они не похожи на «ь», «һ», «ѡ».
+# Звёздочки после буквы, за которыми без пробела идёт слово с заглавной («А***Алексеевна»,
+# «Песель**Борис»): в поисковых полях после них ставится пробел. «Мач**кова», «МАЧ**КОВА»
+# и звёздочки в начале слова («*Тополянская») слово не делят.
+STAR_WORD_BREAK_RE = re.compile(
+    r"(?<=[^\W\d_])(\*+)(?=[A-ZА-ЯЁІЇѢѲѴѠҺ][a-zа-яёіїѣѳѵѡһ])"
+)
+# Инициалы через звёздочки («В*В*», «А*П»): каждый — отдельное слово
+# (заглавные буквы; «*и*а» — слово с пропусками, не инициалы)
+STAR_INITIALS_RE = re.compile(
+    r"(?<![\w*])(?:[A-ZА-ЯЁІЇѢѲѴѠҺ]\*+)+[A-ZА-ЯЁІЇѢѲѴѠҺ]\**(?![\w*])"
+)
+STAR_INITIAL_SPLIT_RE = re.compile(r"(?<=\*)(?=[^\W\d_])")
+# В строке КАПСОМ инициалами считаются только буквы, за каждой из которых звёздочки
+# («А*И*»); «К*А» — слово с пропуском, оно приводится к «К*а»
+CAPS_STAR_INITIALS_RE = re.compile(r"(?:[A-ZА-ЯЁІЇѢѲѴѠҺ]\*+){2,}")
+# Без опоры на регистр (запрос строчными или КАПСОМ): звёздочки между буквами, если
+# дальше идут хотя бы две буквы, и инициалы из любых букв
+STAR_WORD_BREAK_ANY_CASE_RE = re.compile(r"(?<=[^\W\d_])(\*+)(?=[^\W\d_]{2})")
+STAR_INITIALS_ANY_CASE_RE = re.compile(
+    r"(?<![\w*])(?:[^\W\d_]\*+)+[^\W\d_]\**(?![\w*])"
+)
+
+
+def split_star_words(text: str, any_case: bool = False, initials: bool = True) -> str:
+    """Разделяет пробелом слова, слитые звёздочками (для поисковых полей и запроса).
+
+    «А***Алексеевна» -> «А*** Алексеевна», «В*В*» -> «В* В*». Сам текст надписи
+    не меняется: разделение нужно, чтобы находились отдельные слова.
+
+    Args:
+        text: ФИО или строка запроса.
+        any_case: Делить без опоры на регистр («а***алексеевна»): запасной путь поиска,
+            когда слово целиком в индексе не найдено.
+        initials: Делить ли инициалы через звёздочки (в запросе это решается по индексу).
+
+    Returns:
+        Текст с пробелами между слитыми словами.
+    """
+    if "*" not in text:
+        return text
+    word_break, initials_re = (
+        (STAR_WORD_BREAK_ANY_CASE_RE, STAR_INITIALS_ANY_CASE_RE)
+        if any_case
+        else (STAR_WORD_BREAK_RE, STAR_INITIALS_RE)
+    )
+    text = word_break.sub(r"\1 ", text)
+    if not initials:
+        return text
+    return initials_re.sub(lambda m: STAR_INITIAL_SPLIT_RE.sub(" ", m.group(0)), text)
+SINGLE_LATIN_LOOKALIKES = "aceopxykACEOPXYKBHMT"
+SINGLE_LATIN_RE = re.compile(rf"(?<![\w*])[{SINGLE_LATIN_LOOKALIKES}](?![\w*])")
+CYRILLIC_LETTER_RE = re.compile(r"[а-яёА-ЯЁ]")
+# Для ключа сравнения надписей (inscription_compare_key): строчные латинские буквы,
+# похожие на кириллические в каком-либо регистре (m, t, h, b — по заглавным M, T, H, B),
+# и «һ», «ь» — то, во что исправляются строчные h, b («Ибраhимов» -> «Ибраһимов»),
+# тогда как те же буквы капсом читаются как «Н», «В» («ИБРАHИМОВ» -> «Ибранимов»).
+# j не входит: «Jan» и «Ian» — разные имена.
+COMPARE_LATIN_TO_CYRILLIC = str.maketrans("aceopxykimthbһь", "асеорхукімтнвнв")
+_COMPARE_RICHER = frozenset("һьҺЬ")
+# Дореформенные и церковнославянские буквы, которые поиск приравнивает к современным:
+# «і» и «ї» (церковнославянское начертание «і»), «ѵ» (ижица) -> «и», «ѣ» (ять) -> «е»,
+# «ѳ» (фита) -> «ф», «ѡ» (омега) -> «о»; татарская и азербайджанская «һ» -> «х»
+# («Маһмудов» — «Махмудов»). Регистр уже нижний.
+PREREFORM_FOLD = str.maketrans("іїѵѣѳѡһ", "иииефох")
+# Твёрдый знак на конце слова (дореформенное «Іоаннъ», «Родіоновъ»)
+FINAL_HARD_SIGN_RE = re.compile(r"(?<=[а-я])ъ+(?![а-я])")
+# Слово после свёртки однородно по алфавиту и дальше не меняется; смешанное слово
+# может стать исправимым после одной свёртки, поэтому хватает нескольких проходов.
+_FOLD_MAX_PASSES = 4
+
+
+def _is_cyrillic(ch: str) -> bool:
+    return "Ѐ" <= ch <= "ӿ"
+
+
+def _is_latin(ch: str) -> bool:
+    return "a" <= ch <= "z" or "A" <= ch <= "Z"
+
+
+def _char_class(code_points: list[int]) -> str:
+    """Собирает класс символов регулярного выражения из списка кодов (с диапазонами)."""
+    parts: list[str] = []
+    i = 0
+    while i < len(code_points):
+        j = i
+        while j + 1 < len(code_points) and code_points[j + 1] == code_points[j] + 1:
+            j += 1
+        first, last = code_points[i], code_points[j]
+        parts.append(f"\\U{first:08x}" if first == last else f"\\U{first:08x}-\\U{last:08x}")
+        i = j + 1
+    return "[" + "".join(parts) + "]"
+
+
+@functools.lru_cache(maxsize=None)
+def _cleanup_patterns() -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """Регулярные выражения для clean_text: (невидимые символы, пробелы кроме обычного).
+
+    Строятся один раз перебором всех символов Unicode (~0,1 с), чтобы набор совпадал
+    с версией Unicode встроенного Python и не требовал ручного списка.
+    """
+    invisible: list[int] = []
+    spaces: list[int] = []
+    for cp in range(0x110000):
+        ch = chr(cp)
+        if ch == " ":
+            continue
+        if ch.isspace() or cp == 0x200B:
+            spaces.append(cp)
+        elif unicodedata.category(ch) in ("Cf", "Cc"):
+            invisible.append(cp)
+    return re.compile(_char_class(invisible)), re.compile(_char_class(spaces))
+
+
+def clean_text(text: str) -> str:
+    """Убирает из текста невидимые символы и приводит пробелы к обычным одиночным.
+
+    Удаляются символы форматирования Unicode (мягкий перенос, соединители нулевой
+    ширины, BOM, метки направления текста) и управляющие символы. Любой пробельный
+    символ (неразрывный пробел, узкий пробел, табуляция, перевод строки), а также
+    пробел нулевой ширины U+200B, которым иногда разделяют слова, становится обычным
+    пробелом; повторные пробелы схлопываются. Так в базу и в буфер обмена попадает
+    текст, который выглядит и копируется одинаково.
+
+    Args:
+        text: Исходная строка (одна строка надписи или значение поля).
+
+    Returns:
+        Очищенная строка без пробелов по краям.
+    """
+    if not text:
+        return ""
+    invisible_re, spaces_re = _cleanup_patterns()
+    if spaces_re.search(text):
+        text = spaces_re.sub(" ", text)
+    if invisible_re.search(text):
+        text = invisible_re.sub("", text)
+    if "  " in text:
+        text = SPACES_RE.sub(" ", text)
+    return text.strip()
+
+
+def fix_mixed_script_words(text: str) -> str:
+    """Исправляет слова, в которых смешаны латиница и кириллица, по буквам-двойникам.
+
+    Если латинских букв больше и у всех кириллических букв есть латинские двойники,
+    слово переводится в латиницу («Koggе» -> «Kogge», «Mеxico» -> «Mexico»). Иначе, если
+    у всех латинских букв есть кириллические двойники, — в кириллицу («Cергей» ->
+    «Сергей»). В остальных случаях («Пуzкова», «Pelaбha», «Ш*мсен*nар») слово не
+    меняется: какая буква имелась в виду, не ясно.
+    Слова целиком на одном алфавите не меняются, кроме отдельной латинской буквы
+    в кириллической строке без латинских слов («Строковская E М» -> «Строковская Е М»).
+
+    Args:
+        text: Строка надписи.
+
+    Returns:
+        Строка с исправленными словами.
+    """
+    if text.isascii() or not LATIN_LETTER_RE.search(text):
+        return text
+
+    def fix(m: re.Match[str]) -> str:
+        word = m.group(0)
+        latin = [ch for ch in word if _is_latin(ch)]
+        cyrillic = [ch for ch in word if _is_cyrillic(ch)]
+        if not latin or not cyrillic:
+            return word
+        if len(latin) > len(cyrillic) and all(ch in CYRILLIC_LOOKALIKES for ch in cyrillic):
+            return word.translate(CYRILLIC_TO_LATIN)
+        if all(ch in LATIN_LOOKALIKES for ch in latin):
+            return word.translate(LATIN_TO_CYRILLIC)
+        return word
+
+    fixed = LETTERS_WORD_RE.sub(fix, text)
+    if SINGLE_LATIN_RE.search(fixed) and CYRILLIC_LETTER_RE.search(fixed):
+        latin_words = (
+            w for w in LETTERS_WORD_RE.findall(fixed) if sum(map(_is_latin, w)) > 1
+        )
+        if next(latin_words, None) is None:
+            fixed = SINGLE_LATIN_RE.sub(lambda m: m.group(0).translate(LATIN_TO_CYRILLIC), fixed)
+    return fixed
+
+
+def clean_inscription_line(line: str) -> str:
+    """Полная очистка строки надписи перед записью в базу.
+
+    Невидимые символы и лишние пробелы (clean_text), латинские двойники в русских
+    словах (fix_mixed_script_words), регистр ФИО (normalize_name_case).
+
+    Args:
+        line: Одна строка надписи.
+
+    Returns:
+        Очищенная строка (может быть пустой).
+    """
+    cleaned = clean_text(line)
+    return _fix_lookalikes_and_case(cleaned) if cleaned else ""
+
+
+def _fix_lookalikes_and_case(text: str) -> str:
+    """Латинские двойники (fix_mixed_script_words) и регистр ФИО (normalize_name_case).
+
+    Смена регистра может сделать букву двойником («W» — нет, «w» — да; «У» — нет,
+    «у» — да), поэтому исправление повторяется, пока строка меняется: повторный вызов
+    ничего не меняет.
+
+    Args:
+        text: Строка без невидимых символов и лишних пробелов.
+
+    Returns:
+        Исправленная строка.
+    """
+    fixed = fix_mixed_script_words(text)
+    for _ in range(_FOLD_MAX_PASSES):
+        step = fix_mixed_script_words(normalize_name_case(fixed))
+        if step == fixed:
+            break
+        fixed = step
+    return fixed
+
+
+def fold_for_search(text: str) -> str:
+    """Приводит текст к поисковой форме: нижний регистр, ё -> е, дореформенная орфография.
+
+    «Василій», «Василiй», «Іоаннъ», «Анатолїа», «Ѳеодоръ» сводятся к «василий»,
+    «иоанн», «анатолиа», «феодор», чтобы находиться по современному написанию.
+
+    Латинские двойники исправляются до перевода в нижний регистр и так же, как при
+    импорте (_fix_lookalikes_and_case, с нормализацией регистра): у заглавных M, T, H, B
+    есть кириллические пары, у строчных m, t — нет, а h, b значат другие буквы. Поэтому
+    «Mихаил», «Hиколай», вставленные в запрос, находят «Михаил», «Николай», а исходный
+    текст реестра («ТУRNER») сворачивается так же, как сохранённая очищенная строка. Свёртка может сделать из кириллической буквы
+    двойник латинской («aһmed» -> «aхmed»), после чего слово исправляется иначе,
+    поэтому исправление и свёртка повторяются, пока строка меняется: результат
+    устойчив (fold_for_search(fold_for_search(s)) == fold_for_search(s)), и надписи
+    не перезаписываются при каждом повторном импорте.
+
+    Args:
+        text: Исходная строка.
+
+    Returns:
+        Строка в поисковой форме (пробелы не трогаются).
+    """
+    if not text:
+        return ""
+    if text.isascii():
+        return text.lower()
+    # Без латинских букв исправлять нечего, а регистр всё равно сбрасывается
+    fixed = _fix_lookalikes_and_case(text) if LATIN_LETTER_RE.search(text) else text
+    folded = fixed.lower().replace("ё", "е")
+    if folded.isascii():
+        return folded
+    for _ in range(_FOLD_MAX_PASSES):
+        step = fix_mixed_script_words(folded).translate(PREREFORM_FOLD)
+        if "ъ" in step:
+            step = FINAL_HARD_SIGN_RE.sub("", step)
+        if step == folded:
+            break
+        folded = step
+    return folded
+
+
 def normalize_text(text: str) -> str:
-    """Приводит строку к нижнему регистру, заменяет 'ё' на 'е' и схлопывает пробелы.
+    """Приводит строку к поисковой форме (fold_for_search) и схлопывает пробелы.
 
     Args:
         text: Исходная строка.
@@ -48,8 +338,7 @@ def normalize_text(text: str) -> str:
     """
     if not text:
         return ""
-    cleaned = text.lower().replace("ё", "е")
-    return WHITESPACE_RE.sub(" ", cleaned).strip()
+    return WHITESPACE_RE.sub(" ", fold_for_search(text)).strip()
 
 
 def parse_grave_type(raw_type: str | int | None) -> int:
@@ -148,7 +437,7 @@ def split_inscription_cell(cell_text: str | None) -> list[str]:
 
     Returns:
         Список очищенных непустых строк надписей без префикса 'Inscription:'
-        с нормализованным регистром ФИО (normalize_name_case).
+        после clean_inscription_line (невидимые символы, двойники, регистр ФИО).
     """
     if not cell_text:
         return []
@@ -162,9 +451,9 @@ def split_inscription_cell(cell_text: str | None) -> list[str]:
         if line.startswith("Inscription:"):
             line = line[len("Inscription:") :].strip()
         for part in line.split(";"):
-            cleaned = part.strip()
+            cleaned = clean_inscription_line(part)
             if cleaned:
-                result.append(normalize_name_case(cleaned))
+                result.append(cleaned)
     return result
 
 
@@ -177,12 +466,27 @@ NAME_CASE_LOWER_WORDS = frozenset({
 # Признак служебной записи (номер договора, шифр участка) — регистр в ней не трогается
 _NAME_CASE_SERVICE_RE = re.compile(r"[\d№/]")
 _NAME_CASE_WORD_RE = re.compile(r"[^\W\d_]+(?:-[^\W\d_]+)*")
-_NAME_CASE_ROMAN_RE = re.compile(r"^[IVXLC]{1,4}$")
-_NAME_CASE_PATRONYMIC_RE = re.compile(r"(?:вич|вна|ична|чна|ич)$")
+# Римские цифры, в том числе набранные кириллическими «І» и «Х» («НИКОЛАЙ ІІ», «КАРЛ ХІІ»)
+_NAME_CASE_ROMAN_RE = re.compile(
+    r"^(?=[IVXLC])(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$|^C{1,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})$"
+)
+_ROMAN_CYRILLIC = str.maketrans("ІХ", "IX")
+
+
+def _is_roman_numeral(token: str) -> bool:
+    """Римская цифра до CCCXCIX, в том числе с кириллическими «І», «Х» («ХІІ»).
+
+    Проверяется настоящая запись числа, поэтому имена из тех же букв («LILLI»,
+    «CILLI») цифрами не считаются.
+    """
+    return bool(token) and bool(_NAME_CASE_ROMAN_RE.match(token.translate(_ROMAN_CYRILLIC)))
+# Отчество, в том числе дореформенное «Ильичъ», «Іоанновичъ»
+_NAME_CASE_PATRONYMIC_RE = re.compile(r"(?:вич|вна|ична|чна|ич)ъ?$")
 _NAME_CASE_SEGMENT_STARTS = frozenset(" -(\"'«‘’`.")
-_VOWELS = frozenset("аеёиоуыэюяaeiouy")
+_VOWELS = frozenset("аеёиоуыэюяіїѣѵѡaeiouy")
 # Строка может требовать нормализации: две заглавные подряд или слово со строчной после пробела
-_NAME_CASE_CANDIDATE_RE = re.compile(r"[A-ZА-ЯЁ]{2}|\s[a-zа-яё]")
+# Дореформенные буквы (І, Ї, Ѣ, Ѳ, Ѵ, Ѡ) тоже буквы: «Казанцевъ Василій іоаннович»
+_NAME_CASE_CANDIDATE_RE = re.compile(r"[A-ZА-ЯЁІЇѢѲѴѠ]{2}|\s[a-zа-яёіїѣѳѵѡ]")
 
 
 def _title_name_token(token: str, lower_particles: bool) -> str:
@@ -201,7 +505,8 @@ def _title_name_token(token: str, lower_particles: bool) -> str:
     Returns:
         Слово в нормализованном регистре.
     """
-    if lower_particles and token.lower() in NAME_CASE_LOWER_WORDS:
+    # «УРОЖД.», «(УРОЖД.» — частица со знаками препинания вокруг
+    if lower_particles and token.lower().strip("().,;:\"«»") in NAME_CASE_LOWER_WORDS:
         return token.lower()
     out: list[str] = []
     prev = " "
@@ -261,10 +566,11 @@ def normalize_name_case(line: str) -> str:
                 fixed.append(tok)
                 continue
             letters = [c for c in tok if c.isalpha()]
-            if len(letters) <= 1:
-                # Инициал (в том числе после `*`: `*А И`) остаётся как есть
+            if len(letters) <= 1 or CAPS_STAR_INITIALS_RE.fullmatch(tok):
+                # Инициал (в том числе после `*`: `*А И`) и инициалы через звёздочки
+                # (`А*И*`) остаются как есть
                 fixed.append(tok)
-            elif _NAME_CASE_ROMAN_RE.match(tok) and word_idx > 0:
+            elif _is_roman_numeral(tok) and word_idx > 0:
                 fixed.append(tok)
             elif len(letters) <= 3 and not any(c.lower() in _VOWELS for c in letters):
                 fixed.append(tok)
@@ -284,7 +590,11 @@ def normalize_name_case(line: str) -> str:
         if _NAME_CASE_WORD_RE.fullmatch(tok):
             low = tok.lower()
             if tok.isupper():
-                if len(tok) >= 4 and any(c in _VOWELS for c in low):
+                if (
+                    len(tok) >= 4
+                    and any(c in _VOWELS for c in low)
+                    and not (_is_roman_numeral(tok) and word_idx > 0)
+                ):
                     new_tok = _title_name_token(tok, lower_particles=word_idx > 0)
             elif len(tok) >= 4 and tok[:2].isupper() and tok[2:].islower():
                 new_tok = tok[0] + tok[1:].lower()
@@ -308,12 +618,34 @@ def normalize_name_case(line: str) -> str:
     return "".join(fixed) + suffix
 
 
+def inscription_compare_key(line: str) -> str:
+    """Ключ сравнения надписей: нижний регистр, ё -> е, пробелы схлопнуты в один,
+    латинские двойники приведены к кириллице.
+
+    В реестре один и тот же человек нередко записан дважды, и строки отличаются
+    только двойным пробелом («Кокорин(а) А  В» и «Кокорин(а) А В»). Двойники в ключе
+    нужны, чтобы смена правил очистки (fix_mixed_script_words) не задваивала надпись
+    при повторном импорте: сохранённая «Марі*» и та же строка из выгрузки, очищенная
+    по-новому в «Mapi*», — одна надпись.
+
+    Args:
+        line: Строка надписи.
+
+    Returns:
+        Нормализованная строка для сравнения.
+    """
+    key = line.lower().replace("ё", "е")
+    key = key.translate(COMPARE_LATIN_TO_CYRILLIC)
+    return WHITESPACE_RE.sub(" ", key).strip()
+
+
 def deduplicate_inscriptions(lines: list[str]) -> list[str]:
     """Выполняет регистронезависимую префиксную дедупликацию надписей на одном участке.
 
-    Если строка A без учёта регистра (и с заменой ё -> е) является префиксом строки B
-    на том же участке, оставляется более полная строка B. При полном совпадении без учёта
-    регистра предпочтение отдаётся строке в смешанном регистре перед строкой КАПСОМ.
+    Строки сравниваются по inscription_compare_key (без учёта регистра, ё/е и числа
+    пробелов). Если строка A является префиксом строки B на том же участке, оставляется
+    более полная строка B. При полном совпадении предпочтение отдаётся строке в смешанном
+    регистре перед строкой КАПСОМ, а при равном регистре — строке без лишних пробелов.
 
     Args:
         lines: Исходный список строк надписей на участке.
@@ -325,9 +657,9 @@ def deduplicate_inscriptions(lines: list[str]) -> list[str]:
     if len(cleaned) <= 1:
         return cleaned
 
-    norms = [line.lower().replace("ё", "е") for line in cleaned]
+    norms = [inscription_compare_key(line) for line in cleaned]
 
-    # Шаг 1: схлопывание точных регистронезависимых дублей
+    # Шаг 1: схлопывание дублей, совпадающих с точностью до регистра и пробелов
     unique_lines: list[str] = []
     unique_norms: list[str] = []
     norm_to_idx: dict[str, int] = {}
@@ -336,7 +668,16 @@ def deduplicate_inscriptions(lines: list[str]) -> list[str]:
         if norm in norm_to_idx:
             idx = norm_to_idx[norm]
             existing = unique_lines[idx]
-            if existing.isupper() and not line.isupper():
+            if existing.isupper() != line.isupper():
+                if existing.isupper():
+                    unique_lines[idx] = line
+            elif len(line) < len(existing) or (
+                len(line) == len(existing)
+                and sum(map(_COMPARE_RICHER.__contains__, line))
+                > sum(map(_COMPARE_RICHER.__contains__, existing))
+            ):
+                # При равной длине — строка с «һ», «ь»: в «Ибраһимов» буква прочитана
+                # по строчной h, в «Ибранимов» — угадана по H капсом
                 unique_lines[idx] = line
         else:
             norm_to_idx[norm] = len(unique_lines)
@@ -468,7 +809,8 @@ def parse_inscription_line(raw_line: str) -> ParsedPerson:
     line = raw_line.strip()
     fio_raw, date_tokens = _split_trailing_dates(line)
     logical_dates = _group_date_tokens(date_tokens)
-    fio_norm = normalize_text(fio_raw)
+    # «А***Алексеевна»: после нечитаемых букв без пробела начинается новое слово
+    fio_norm = normalize_text(split_star_words(fio_raw))
     words = WORD_RE.findall(fio_norm)
 
     surname = words[0] if len(words) > 0 else None
