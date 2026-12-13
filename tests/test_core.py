@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from contextlib import closing
 import gzip
 import io
 import json
@@ -63,6 +64,21 @@ from src.search import (
 )
 from src import __version__
 from src.web_app import create_http_server
+
+
+def _set_available_version(panels) -> None:
+    panels.available_version = "1.2.3"
+
+
+_local_updates = patch("src.web_app.Panels.start", _set_available_version)
+
+
+def setUpModule() -> None:
+    _local_updates.start()
+
+
+def tearDownModule() -> None:
+    _local_updates.stop()
 
 
 class ParserEdgeCasesTest(unittest.TestCase):
@@ -405,7 +421,7 @@ class ImportMergeAndSearchTest(unittest.TestCase):
         import_file(self.csv_path, self.db_path)
 
         def stored(gid: int) -> list[str]:
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn:
                 rows = conn.execute(
                     "SELECT raw_line FROM persons WHERE global_id = ? ORDER BY id", (gid,)
                 ).fetchall()
@@ -417,7 +433,7 @@ class ImportMergeAndSearchTest(unittest.TestCase):
         )
 
         # Имитация базы старой версии: надпись хранится КАПСОМ
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 "UPDATE persons SET raw_line = ? WHERE global_id = ?",
                 ("ЩУКИНА ЛЮДМИЛА АЛЕКСАНДРОВНА,16.03.1954,18.12.2015", 2606331479),
@@ -733,6 +749,7 @@ class ImportMergeAndSearchTest(unittest.TestCase):
             )
             self.assertEqual(hb_resp1["status"], "ok")
             self.assertEqual(hb_resp1["active_clients"], 1)
+            self.assertEqual(hb_resp1["available_version"], "1.2.3")
 
             hb_req2 = urllib.request.Request(
                 f"{base}/api/heartbeat",
@@ -758,6 +775,9 @@ class ImportMergeAndSearchTest(unittest.TestCase):
             # Проверка _is_our_server_running на живом сервере
             self.assertTrue(_is_our_server_running(host, port))
             self.assertFalse(_is_our_server_running(host, 0))
+            with self.assertRaises(OSError):
+                with create_http_server(self.db_path, host=host, port=port, idle_timeout_sec=0):
+                    self.fail("Второй сервер занял тот же порт")
 
             # Проверка POST /api/client/error, POST /api/open-log-dir и GET /api/log.zip
             log_file = self.db_path.parent / "logs" / "app.log"
@@ -1812,6 +1832,28 @@ class InputValidationTest(unittest.TestCase):
             self.assertFalse(st["running"])
             self.assertEqual(st["phase"], "error")
             self.assertIn("global_id", st["error"])
+            archive = io.BytesIO()
+            with zipfile.ZipFile(archive, "w") as zf:
+                zf.writestr("data.csv", b"global_id;Cemetery\n1;A\n")
+            encrypted = bytearray(archive.getvalue())
+            encrypted[6] |= 1
+            encrypted[encrypted.index(b"PK\x01\x02") + 8] |= 1
+            for name, payload in (
+                ("encrypted.zip", bytes(encrypted)),
+                ("bad.xml", b'<?xml version="1.0" encoding="no-such-codec"?><test/>'),
+            ):
+                with self.subTest(name=name):
+                    request = urllib.request.Request(
+                        f"{base}/api/import/upload?filename={name}", data=payload
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as failure:
+                        urllib.request.urlopen(request, timeout=3)
+                    with failure.exception as error:
+                        self.assertEqual(error.code, 400)
+                    with urllib.request.urlopen(f"{base}/api/import/status") as status:
+                        self.assertFalse(json.load(status)["running"])
+            self.assertEqual(list(in_dir.iterdir()), [])
+            self.assertEqual(list(tmp_dir.iterdir()), [])
         finally:
             srv.shutdown()
             srv.server_close()
@@ -2479,7 +2521,7 @@ class TextCleanupTest(unittest.TestCase):
         path = self._write_json("dump_2025-01-01.json", ["РЕДАКОВ ІWАНН СИМЕWНОВИЧ"])
         import_file(path, self.db_path)
         for _ in range(2):
-            with sqlite3.connect(self.db_path) as conn:
+            with closing(sqlite3.connect(self.db_path)) as conn, conn:
                 conn.execute("DELETE FROM import_history")
             self.assertEqual(import_file(path, self.db_path).plots_updated, 0)
         self.assertEqual(self._stored_lines(), ["Редаков Іѡанн Симеѡнович"])

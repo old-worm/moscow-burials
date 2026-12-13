@@ -646,6 +646,10 @@ async function loadSources() {
     tbody.innerHTML = "";
     for (const f of files) {
       const tr = document.createElement("tr");
+      if (f.imported) {
+        tr.dataset.fileName = f.file_name;
+        tr.dataset.sha256 = f.sha256;
+      }
       const statusBadge = f.imported
         ? `<span class="badge-ok">Импортирован</span>`
         : `<span class="badge-new">Не импортирован</span>`;
@@ -669,7 +673,9 @@ async function loadSources() {
         </td>
         <td>${statusBadge}</td>
         <td style="text-align: right;">
-          <button type="button" class="btn btn-outline btn-start-import" data-file="${escapeHtml(f.file_name)}" style="height: 30px; padding: 0 12px; font-size: 12.5px;" ${isRunning ? "disabled" : ""}>${btnLabel}</button>
+          <div class="source-actions">
+            <button type="button" class="btn btn-outline btn-start-import" data-file="${escapeHtml(f.file_name)}" ${isRunning ? "disabled" : ""}>${btnLabel}</button>
+          </div>
         </td>
       `;
       tbody.appendChild(tr);
@@ -683,6 +689,7 @@ async function loadSources() {
         await startImportFromInput(fileName, srcDate);
       });
     });
+    document.dispatchEvent(new Event("sourcesloaded"));
   } catch (err) {
     if (err instanceof TypeError) {
       showServerStoppedOverlay(false);

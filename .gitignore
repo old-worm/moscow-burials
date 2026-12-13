@@ -9,10 +9,12 @@ venv/
 *.env
 .env
 tmp/
+/private/
 input/
 output/
 logs/
 build/
+*.egg-info/
 dist/
 *.spec
 data-64023-*

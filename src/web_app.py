@@ -9,6 +9,7 @@ from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
+import ipaddress
 import json
 import logging
 import os
@@ -42,6 +43,8 @@ from src.map_data import load_cemetery_geometry
 from src.models import PersonFilter, SearchQuery
 from src.parser import format_display_inscription
 from src.search import NAME_VARIANT_LEVELS, get_db_meta, search_plots
+from src.panels import Panels
+from src.sharing_pacing import pause_compression_during_import
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +52,8 @@ STATIC_ROUTES: dict[str, tuple[str, str]] = {
     "/": ("static/index.html", "text/html; charset=utf-8"),
     "/index.html": ("static/index.html", "text/html; charset=utf-8"),
     "/static/styles.css": ("static/styles.css", "text/css; charset=utf-8"),
+    "/static/update-banner.js": ("static/update-banner.js", "application/javascript; charset=utf-8"),
+    "/static/update-banner.css": ("static/update-banner.css", "text/css; charset=utf-8"),
     "/static/app.js": ("static/app.js", "application/javascript; charset=utf-8"),
     "/coat_of_arms.svg": ("static/coat_of_arms.svg", "image/svg+xml; charset=utf-8"),
     "/favicon.ico": ("static/coat_of_arms.svg", "image/svg+xml; charset=utf-8"),
@@ -336,6 +341,7 @@ def create_http_server(
     resolved_input.mkdir(parents=True, exist_ok=True)
     resolved_tmp.mkdir(parents=True, exist_ok=True)
 
+    panels = Panels(resolved_db, resolved_input)
     cached_meta: dict[str, Any] | None = None
     # Сжатые ответы /api/cemetery/<id>/geometry; сбрасываются вместе с cached_meta.
     geometry_cache: dict[int, bytes] = {}
@@ -465,11 +471,12 @@ def create_http_server(
         known_sha256: str | None = None,
         was_dup: bool = False,
         remove_on_validation_error: bool = False,
+        continuing_upload: bool = False,
     ) -> dict[str, Any]:
         nonlocal cached_meta, current_cancel_token
         cancel_token = ImportCancelToken()
         with job_lock:
-            if import_job["running"]:
+            if import_job["running"] and not continuing_upload:
                 raise RuntimeError("Импорт другого файла уже выполняется")
             current_cancel_token = cancel_token
             import_job.clear()
@@ -484,6 +491,7 @@ def create_http_server(
             )
             snapshot = dict(import_job)
 
+        @pause_compression_during_import()
         def _worker() -> None:
             nonlocal cached_meta, current_cancel_token
             logger.info(
@@ -501,6 +509,7 @@ def create_http_server(
                     progress_cb=_update_progress,
                     cancel_token=cancel_token,
                 )
+                panels.imports_changed()
                 cached_meta = None
                 _invalidate_geometry_cache()
                 with job_lock:
@@ -551,7 +560,13 @@ def create_http_server(
                     pass
 
         t = threading.Thread(target=_worker, daemon=True)
-        t.start()
+        try:
+            t.start()
+        except RuntimeError as exc:
+            with job_lock:
+                current_cancel_token = None
+                import_job.update(running=False, phase="error", error=str(exc))
+            raise
         return snapshot
 
     class GravesRequestHandler(BaseHTTPRequestHandler):
@@ -663,6 +678,9 @@ def create_http_server(
                         if rel_path.startswith(LONG_CACHE_PREFIXES)
                         else {"Cache-Control": "no-cache"}
                     )
+                    if route in ("/", "/index.html"):
+                        extra["Content-Security-Policy"] = "frame-ancestors 'none'"
+                        extra["X-Frame-Options"] = "DENY"
                     self._send_bytes(
                         static_bytes,
                         content_type,
@@ -820,11 +838,39 @@ def create_http_server(
                     pass
             return cid or "anonymous"
 
+        def _panel_request(self):
+            try:
+                port = self.server.server_port
+                host = self.headers.get("Host", "")
+                if (host not in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}")
+                        or not ipaddress.ip_address(self.client_address[0]).is_loopback
+                        or self.headers.get("Origin") != "http://" + host
+                        or self.headers.get_content_type() != "application/json"):
+                    self._send_json({}, status=HTTPStatus.FORBIDDEN)
+                    return
+                length = int(self.headers.get("Content-Length", "0"))
+                if not 0 < length <= 2048:
+                    self._send_json({}, status=HTTPStatus.BAD_REQUEST)
+                    return
+                message = json.loads(self.rfile.read(length))
+                action = message.get("action")
+                skipped = message.get("skipped")
+                if action == "poll":
+                    self._send_json(panels.poll(skipped, imports=message.get("imports") is True))
+                else:
+                    self._send_json({"ok": panels.action(action, message.get("token"))})
+            except Exception:
+                self._send_json({})
+
         def do_POST(self) -> None:
             """Обрабатывает входящие HTTP POST-запросы."""
             nonlocal cached_meta, last_client_activity
             parsed = urlparse(self.path)
             route = parsed.path
+
+            if route == "/api/panel":
+                self._panel_request()
+                return
 
             if route == "/api/heartbeat":
                 cid = self._extract_client_id(parsed.query)
@@ -834,7 +880,11 @@ def create_http_server(
                     active_clients[cid] = now
                     last_client_activity = now
                     count = len(active_clients)
-                self._send_json({"status": "ok", "active_clients": count})
+                self._send_json({
+                    "status": "ok",
+                    "active_clients": count,
+                    "available_version": panels.available_version,
+                })
                 return
 
             if route == "/api/client/close":
@@ -966,6 +1016,7 @@ def create_http_server(
                             )
                             return
                         clear_db(resolved_db)
+                        panels.imports_changed()
                         cached_meta = None
                         _invalidate_geometry_cache()
                         import_job.clear()
@@ -1018,16 +1069,8 @@ def create_http_server(
 
             if route == "/api/import/upload":
                 try:
-                    with job_lock:
-                        if import_job["running"]:
-                            self._send_json(
-                                {"error": "Импорт другого файла уже выполняется"},
-                                status=HTTPStatus.CONFLICT,
-                            )
-                            return
-
                     qs = parse_qs(parsed.query, keep_blank_values=False)
-                    raw_fname = unquote(_first_param(qs, "filename") or "uploaded.xlsx")
+                    raw_fname = qs.get("filename", ["uploaded.xlsx"])[0]
                     safe_fname = Path(raw_fname).name
                     src_date = _first_param(qs, "source_date") or None
                     content_length = int(self.headers.get("Content-Length", "0"))
@@ -1037,6 +1080,8 @@ def create_http_server(
                             f"Скачайте полный файл выгрузки (.xlsx, .csv, .json или .xml)."
                         )
                         with job_lock:
+                            if import_job["running"]:
+                                raise RuntimeError("Импорт другого файла уже выполняется")
                             import_job.clear()
                             import_job.update(
                                 _make_import_job_state(
@@ -1054,6 +1099,8 @@ def create_http_server(
                         return
 
                     with job_lock:
+                        if import_job["running"]:
+                            raise RuntimeError("Импорт другого файла уже выполняется")
                         import_job.clear()
                         import_job.update(
                             _make_import_job_state(
@@ -1073,23 +1120,22 @@ def create_http_server(
                             content_length,
                             src_date or "авто",
                         )
-                        saved_path, sha_hex, was_dup = save_uploaded_stream_to_input(
-                            stream=self.rfile,
-                            content_length=content_length,
-                            raw_filename=raw_fname,
-                            input_dir=resolved_input,
-                            tmp_dir=resolved_tmp,
-                            progress_cb=_update_progress,
-                        )
-                    except (ValueError, OSError) as exc:
+                        with pause_compression_during_import():
+                            saved_path, sha_hex, was_dup = save_uploaded_stream_to_input(
+                                stream=self.rfile,
+                                content_length=content_length,
+                                raw_filename=raw_fname,
+                                db_path=resolved_db,
+                                input_dir=resolved_input,
+                                tmp_dir=resolved_tmp,
+                                progress_cb=_update_progress,
+                            )
+                    except Exception as exc:
                         with job_lock:
                             import_job["running"] = False
                             import_job["phase"] = "error"
                             import_job["error"] = str(exc)
                         raise
-
-                    with job_lock:
-                        import_job["running"] = False
 
                     st = _start_background_import(
                         target_file=saved_path,
@@ -1097,6 +1143,7 @@ def create_http_server(
                         known_sha256=sha_hex,
                         was_dup=was_dup,
                         remove_on_validation_error=not was_dup,
+                        continuing_upload=True,
                     )
                     self._send_json(st)
                 except ValueError as exc:
@@ -1106,7 +1153,7 @@ def create_http_server(
                     )
                 except RuntimeError as exc:
                     self._send_json({"error": str(exc)}, status=HTTPStatus.CONFLICT)
-                except (sqlite3.Error, OSError) as exc:
+                except Exception as exc:
                     logger.exception("Ошибка при загрузке /api/import/upload")
                     self._send_json(
                         {"error": str(exc)},
@@ -1124,6 +1171,8 @@ def create_http_server(
             msg = fmt % args
             status_code = str(args[1]) if len(args) > 1 else ""
             req_path = urlparse(self.path).path
+            if req_path == "/api/panel":
+                return
             if status_code == "200" and (
                 req_path
                 in (
@@ -1141,6 +1190,12 @@ def create_http_server(
     class LocalLoopbackHTTPServer(ThreadingHTTPServer):
         """HTTP-сервер для loopback-интерфейса без вызова socket.getfqdn() (предотвращает mDNS-запрос macOS)."""
 
+        allow_reuse_address = sys.platform != "win32"
+
+        def server_close(self) -> None:
+            panels.stop()
+            super().server_close()
+
         def server_bind(self) -> None:
             """Привязывает сокет без DNS/Bonjour-резолвинга имени хоста."""
             socketserver.TCPServer.server_bind(self)
@@ -1149,6 +1204,8 @@ def create_http_server(
             self.server_port = int(port_num)
 
     server = LocalLoopbackHTTPServer((host, port), GravesRequestHandler)
+
+    panels.start()
 
     if idle_timeout_sec > 0:
         check_interval = min(5.0, max(0.05, idle_timeout_sec / 2.0))

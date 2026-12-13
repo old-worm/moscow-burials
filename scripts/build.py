@@ -13,9 +13,12 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from typing import NamedTuple
 
 from src.db import DB_FILE_NAME, DEFAULT_DB_PATH
+from src.sharing_codec import codec_module_name, zstd_available
+from src.updates import valid_endpoint
 
 logger = logging.getLogger(__name__)
 
@@ -393,8 +396,7 @@ def _patch_and_sign_macos_app(app_bundle: Path, version: str) -> None:
     """
     info_plist = app_bundle / "Contents" / "Info.plist"
     if not info_plist.is_file():
-        logger.warning("Файл Info.plist не найден: %s", info_plist)
-        return
+        raise FileNotFoundError(info_plist)
 
     with info_plist.open("rb") as fp:
         plist_data = plistlib.load(fp)
@@ -680,8 +682,6 @@ def _make_release_dmg(
     """
     from dmgbuild import build_dmg
 
-    _remove_junk_files(app_bundle)
-
     work_dir = app_bundle.parent.parent / "tmp" / "dmg"
     if work_dir.exists():
         shutil.rmtree(work_dir)
@@ -758,8 +758,8 @@ def _release_stem(project_root: Path, name: str, os_tag: str, arch_tag: str) -> 
 def _make_release_zip(target: Path, archive_stem: str) -> Path:
     """Упаковывает только собранное приложение в zip-архив для публикации в Releases.
 
-    Перед упаковкой удаляет служебные файлы ОС (.DS_Store, ._*, Thumbs.db, desktop.ini),
-    чтобы они не попали в публичный архив. На macOS архив создаётся через ditto
+    Удаляет из неподписанной папки служебные файлы ОС (.DS_Store, ._*, Thumbs.db, desktop.ini),
+    чтобы они не попали в публичный архив. На macOS очистка выполнена до подписи, архив создаётся через ditto
     без resource fork и расширенных атрибутов (сохраняет симлинки и подпись .app).
 
     Args:
@@ -769,7 +769,8 @@ def _make_release_zip(target: Path, archive_stem: str) -> Path:
     Returns:
         Путь к созданному zip-архиву рядом с target.
     """
-    _remove_junk_files(target)
+    if sys.platform != "darwin":
+        _remove_junk_files(target)
 
     archive_path = target.parent / f"{archive_stem}.zip"
     if archive_path.exists():
@@ -799,6 +800,17 @@ def _make_release_zip(target: Path, archive_stem: str) -> Path:
         )
     logger.info("Создан релизный архив: %s", archive_path)
     return archive_path
+
+
+def _configure_endpoint(cmd, env, directory):
+    endpoint = env.pop("MOSCOW_BURIALS_FUNCTION_ENDPOINT", None)
+    if endpoint is None:
+        return
+    if endpoint and not valid_endpoint(endpoint):
+        raise ValueError("Недопустимый адрес функции обновлений")
+    hook = Path(directory) / "runtime_endpoint.py"
+    hook.write_text(f"import src.updates\nsrc.updates.FUNCTION_ENDPOINT = {endpoint!r}\n", encoding="utf-8")
+    cmd.extend(["--runtime-hook", str(hook), "--paths", str(hook.parent)])
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -890,6 +902,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    if not zstd_available():
+        logger.error('Для сборки нужен кодировщик Zstandard. Установите зависимости командой: %s -m pip install ".[build]"', sys.executable)
+        return 1
+    codec_module = codec_module_name()
     sep = ";" if os.name == "nt" else ":"
     effective_name = (
         APP_DISPLAY_NAME
@@ -915,7 +931,13 @@ def main(argv: list[str] | None = None) -> int:
         str(project_root),
         "--add-data",
         f"{project_root / 'src' / 'static'}{sep}{Path('src') / 'static'}",
+        "--add-data",
+        f"{project_root / 'assets' / 'zstd-LICENSE.txt'}{sep}licenses",
+        "--hidden-import",
+        codec_module,
     ]
+    if codec_module != "compression.zstd":
+        cmd.extend(["--copy-metadata", codec_module])
 
     env = os.environ.copy()
     icns_path: Path | None = None
@@ -945,10 +967,14 @@ def main(argv: list[str] | None = None) -> int:
         else:
             logger.warning("Иконка %s не найдена, сборка продолжится без иконки.", ico_path)
 
-    cmd.append(str(entry_script))
-
-    logger.info("Запуск сборки PyInstaller: %s", " ".join(cmd))
-    result = subprocess.run(cmd, cwd=str(project_root), env=env, check=False)
+    with tempfile.TemporaryDirectory() as runtime_dir:
+        try:
+            _configure_endpoint(cmd, env, runtime_dir)
+        except ValueError as exc:
+            parser.error(str(exc))
+        cmd.append(str(entry_script))
+        logger.info("Запуск сборки PyInstaller: %s", " ".join(cmd))
+        result = subprocess.run(cmd, cwd=str(project_root), env=env, check=False)
     if result.returncode != 0:
         return result.returncode
 
@@ -980,7 +1006,12 @@ def main(argv: list[str] | None = None) -> int:
                 raw_app_bundle.rename(target_app_bundle)
             if dist_dir.is_dir():
                 shutil.rmtree(dist_dir)
+            _remove_junk_files(target_app_bundle)
             _patch_and_sign_macos_app(target_app_bundle, _project_version(project_root))
+            subprocess.run(
+                ["codesign", "--verify", "--deep", "--strict", str(target_app_bundle)],
+                check=True,
+            )
             problems = _verify_macos_bundle(target_app_bundle, args.target_arch)
             if problems:
                 for problem in problems:
@@ -1017,6 +1048,8 @@ def main(argv: list[str] | None = None) -> int:
                 shutil.rmtree(target_app_bundle)
                 logger.info("Бандл %s удалён: приложение есть в образе диска.", target_app_bundle.name)
             return 0
+        logger.error("PyInstaller не создал приложение %s", raw_app_bundle)
+        return 1
 
     logger.info("Сборка успешно завершена: %s", dist_dir)
     if args.dmg:

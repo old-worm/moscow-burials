@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import csv
 from datetime import datetime, timezone
+import errno
 import functools
 import gzip
 import hashlib
@@ -34,6 +35,7 @@ from src.db import (
 )
 from src.geometry import encode_ring, extract_outer_ring
 from src.models import ImportStats, PlotRecord
+from src.sharing_policy import valid_original_name
 from src.parser import (
     deduplicate_inscriptions,
     clean_inscription_line,
@@ -518,6 +520,10 @@ def validate_source_file(
                     )
         except DataValidationError:
             raise
+        except RuntimeError as exc:
+            raise DataValidationError(
+                f"Не удалось прочитать ZIP «{name}». Проверьте способ сжатия и защиту паролем."
+            ) from exc
         except (zipfile.BadZipFile, EOFError, zlib.error, OSError) as exc:
             raise DataValidationError(
                 f"Файл «{name}» повреждён или скачан не полностью "
@@ -697,12 +703,15 @@ def _extract_date_from_xlsx_zip(zf: zipfile.ZipFile) -> str | None:
     return None
 
 
+def _file_identity(st: os.stat_result) -> str:
+    key = st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+    return hashlib.sha256(str(key).encode("ascii")).hexdigest()
+
+
 @functools.lru_cache(maxsize=256)
-def _detect_source_date_cached(
-    path_str: str, size: int, mtime_ns: int
-) -> str | None:
-    """Кешируемая реализация detect_source_date (инвалидируется по size/mtime_ns)."""
-    del size, mtime_ns
+def _detect_source_date_cached(path_str: str, identity: str) -> str | None:
+    """Кешируемая реализация detect_source_date."""
+    del identity
     path = Path(path_str)
     inner_member: str | None = None
     if path.is_file() and (
@@ -722,7 +731,7 @@ def _detect_source_date_cached(
                                 found = _extract_date_from_xlsx_zip(inner_zf)
                                 if found:
                                     return found
-        except (zipfile.BadZipFile, ET.ParseError, OSError):
+        except (zipfile.BadZipFile, ET.ParseError, LookupError, RuntimeError, OSError):
             pass
 
     if inner_member:
@@ -751,7 +760,7 @@ def detect_source_date(file_path: str | Path) -> str | None:
     path = Path(file_path)
     if path.is_file():
         st = path.stat()
-        return _detect_source_date_cached(str(path.resolve()), st.st_size, st.st_mtime_ns)
+        return _detect_source_date_cached(str(path.resolve()), _file_identity(st))
     return _extract_date_from_filename(path.name)
 
 
@@ -974,7 +983,7 @@ def iter_xlsx_plots(
                 )
     except DataValidationError:
         raise
-    except (ET.ParseError, zipfile.BadZipFile, gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
+    except (ET.ParseError, LookupError, RuntimeError, zipfile.BadZipFile, gzip.BadGzipFile, EOFError, zlib.error, OSError) as exc:
         raise DataValidationError(
             f"Файл XLSX «{name}» повреждён или обрезан "
             f"(ошибка разбора XML на участке №{plots_yielded + 1}): {exc}"
@@ -1573,6 +1582,8 @@ def iter_xml_plots(
                     yield record
     except DataValidationError:
         raise
+    except LookupError as exc:
+        raise DataValidationError(f"Файл XML «{name}» содержит неизвестную кодировку.") from exc
     except ET.ParseError as exc:
         raise DataValidationError(
             f"Файл XML «{name}» повреждён, обрезан или содержит синтаксическую ошибку XML: {exc}"
@@ -2076,7 +2087,9 @@ def import_file(
     t0 = time.perf_counter()
     src_path = Path(file_path)
     validate_source_file(src_path)
-    file_size = src_path.stat().st_size
+    file_stat = src_path.stat()
+    file_size = file_stat.st_size
+    file_identity = _file_identity(file_stat)
     effective_date = (
         source_date
         if (source_date and _is_valid_source_date(source_date))
@@ -2200,16 +2213,19 @@ def import_file(
 
         rebuild_fts_indexes(conn, on_step=_on_index_step)
 
-        imported_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if _file_identity(src_path.stat()) != file_identity:
+            raise OSError(f"Файл «{src_path.name}» изменился во время импорта.")
+        imported_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         conn.execute(
             """
             INSERT INTO import_history (
-                sha256, file_name, file_size, source_date,
+                sha256, file_name, file_size, file_identity, source_date,
                 plots_seen, persons_seen, plots_inserted, plots_updated, persons_inserted, imported_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(sha256) DO UPDATE SET
                 file_name = excluded.file_name,
                 file_size = excluded.file_size,
+                file_identity = excluded.file_identity,
                 source_date = COALESCE(excluded.source_date, import_history.source_date),
                 plots_seen = excluded.plots_seen,
                 persons_seen = excluded.persons_seen,
@@ -2222,6 +2238,7 @@ def import_file(
                 sha256_hex,
                 src_path.name,
                 file_size,
+                file_identity,
                 effective_date,
                 plots_seen,
                 persons_seen,
@@ -2269,23 +2286,14 @@ def import_file(
 
 
 @functools.lru_cache(maxsize=64)
-def _compute_cached_sha256(path_str: str, size: int, mtime_ns: int) -> str:
-    """Вычисляет SHA-256 файла с мемоизацией по (путь, размер, mtime_ns).
-
-    Args:
-        path_str: Абсолютный путь к файлу в виде строки.
-        size: Размер файла в байтах.
-        mtime_ns: Время модификации файла в наносекундах.
-
-    Returns:
-        Шестнадцатеричная строка SHA-256 дайджеста.
-    """
-    _ = (size, mtime_ns)
+def _compute_cached_sha256(path_str: str, identity: str) -> str:
+    """Вычисляет SHA-256 файла с мемоизацией по пути и атрибутам файла."""
+    del identity
     return compute_file_sha256(path_str)
 
 
 def _get_cached_sha256(file_path: Path, stat: os.stat_result | None = None) -> str:
-    """Возвращает SHA-256 файла с кэшированием по (путь, размер, mtime_ns).
+    """Возвращает SHA-256 файла с кэшированием по пути и атрибутам файла.
 
     Args:
         file_path: Путь к файлу.
@@ -2295,7 +2303,7 @@ def _get_cached_sha256(file_path: Path, stat: os.stat_result | None = None) -> s
         Шестнадцатеричная строка SHA-256 дайджеста.
     """
     st = stat if stat is not None else file_path.stat()
-    return _compute_cached_sha256(str(file_path.resolve()), st.st_size, st.st_mtime_ns)
+    return _compute_cached_sha256(str(file_path.resolve()), _file_identity(st))
 
 
 def list_input_sources(
@@ -2317,12 +2325,15 @@ def list_input_sources(
 
     history_rows: list[dict[str, Any]] = []
     history_by_sha: dict[str, dict[str, Any]] = {}
-    history_by_name_size: dict[tuple[str, int], dict[str, Any]] = {}
+    history_by_identity: dict[str, dict[str, Any]] = {}
+    sizes: set[int] = set()
 
     with open_search_db(db_path) as conn:
-        for r in conn.execute("""
+        fields = {r[1] for r in conn.execute("PRAGMA table_info(import_history)")}
+        identity = "file_identity" if "file_identity" in fields else "NULL AS file_identity"
+        for r in conn.execute(f"""
             SELECT
-                sha256, file_name, file_size, source_date,
+                sha256, file_name, file_size, {identity}, source_date,
                 plots_seen, persons_seen, plots_inserted, plots_updated, persons_inserted, imported_at
             FROM import_history
             ORDER BY imported_at DESC
@@ -2341,19 +2352,27 @@ def list_input_sources(
             }
             history_rows.append(item)
             history_by_sha[r["sha256"]] = item
-            history_by_name_size[(r["file_name"], int(r["file_size"]))] = item
+            sizes.add(item["file_size"])
+            if r["file_identity"]:
+                history_by_identity[r["file_identity"]] = item
 
     files_info: list[dict[str, Any]] = []
     for p in sorted(in_path.iterdir()):
-        if not p.is_file() or p.name.startswith("."):
+        if p.name.startswith(".") or p.suffix.lower() not in SUPPORTED_SOURCE_EXTS:
             continue
-        if p.suffix.lower() not in SUPPORTED_SOURCE_EXTS:
+        try:
+            if not p.is_file():
+                continue
+            st = p.stat()
+            detected_date = detect_source_date(p)
+            identity = _file_identity(st)
+            hist = history_by_identity.get(identity)
+            if hist is None and st.st_size in sizes:
+                hist = history_by_sha.get(_get_cached_sha256(p, st))
+            if identity != _file_identity(p.stat()):
+                continue
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
             continue
-        st = p.stat()
-        detected_date = detect_source_date(p)
-        hist = history_by_name_size.get((p.name, st.st_size))
-        if hist is None and any(h["file_size"] == st.st_size for h in history_rows):
-            hist = history_by_sha.get(_get_cached_sha256(p, st))
         files_info.append(
             {
                 "file_name": p.name,
@@ -2365,6 +2384,7 @@ def list_input_sources(
                 ),
                 "detected_date": detected_date,
                 "imported": hist is not None,
+                "sha256": hist["sha256"] if hist else None,
                 "imported_at": hist["imported_at"] if hist else None,
                 "plots_seen": hist["plots_seen"] if hist else None,
                 "persons_seen": hist["persons_seen"] if hist else None,
@@ -2400,14 +2420,14 @@ def _unique_input_path(in_path: Path, name: str) -> Path:
         Путь к ещё не существующему файлу.
     """
     dest = in_path / name
-    if not dest.exists():
+    if not os.path.lexists(dest):
         return dest
     parts = Path(name).suffixes
     chain = parts[-2:] if len(parts) > 1 and parts[-2].lower() in _DATA_EXTENSIONS else parts[-1:]
     suffixes = "".join(chain)
     stem = name[: len(name) - len(suffixes)] if suffixes else name
     idx = 1
-    while dest.exists():
+    while os.path.lexists(dest):
         dest = in_path / f"{stem}_{idx}{suffixes}"
         idx += 1
     return dest
@@ -2518,9 +2538,35 @@ def _compress_file_to_deterministic_zip(
     zinfo = zipfile.ZipInfo(filename=arcname, date_time=AUTO_ZIP_DATE_TIME)
     zinfo.compress_type = zipfile.ZIP_DEFLATED
     with zipfile.ZipFile(dst_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zinfo.file_size = src_path.stat().st_size
         with src_path.open("rb") as in_f, zf.open(zinfo, "w") as out_f:
             shutil.copyfileobj(in_f, out_f, length=65536)
     return compute_file_sha256(dst_zip), dst_zip.stat().st_size
+
+
+def _store_upload(source: Path, directory: Path, name: str, fallback: str) -> Path:
+    while True:
+        try:
+            dest = _unique_input_path(directory, name)
+            if os.name == "nt" and name != fallback and (
+                    len(dest.name.encode("utf-16-le")) > 510 or len(str(dest.absolute()).encode("utf-16-le")) >= 520):
+                name = fallback
+                continue
+            with dest.open("xb"):
+                pass
+            break
+        except FileExistsError:
+            continue
+        except OSError as error:
+            if name == fallback or (error.errno != errno.ENAMETOOLONG and getattr(error, "winerror", None) != 206):
+                raise
+            name = fallback
+    try:
+        os.replace(source, dest)
+    except OSError:
+        dest.unlink(missing_ok=True)
+        raise
+    return dest
 
 
 def save_uploaded_stream_to_input(
@@ -2530,11 +2576,14 @@ def save_uploaded_stream_to_input(
     input_dir: str | Path,
     tmp_dir: str | Path,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    *,
+    db_path: str | Path | None = None,
 ) -> tuple[Path, str, bool]:
     """Потоково сохраняет загруженный из браузера файл во временный файл и переносит в input/ без дубликатов.
 
     Несжатые текстовые выгрузки (.json, .csv, .xml) автоматически сжимаются в .zip
-    для экономии места на диске; к имени дописывается «.zip» («data.xml» → «data.xml.zip»). Уже сжатые файлы (.zip, .gz, .xlsx) сохраняются как есть.
+    с добавлением расширения («data.xml» → «data.xml.zip»). При нехватке места на ZIP
+    сохраняется принятый оригинал. Уже сжатые файлы (.zip, .gz, .xlsx) сохраняются как есть.
     Если в папке input/ уже есть файл с таким же размером и SHA-256, временный файл
     удаляется, а функция возвращает путь к уже существующему файлу в input/.
 
@@ -2554,8 +2603,10 @@ def save_uploaded_stream_to_input(
     in_path.mkdir(parents=True, exist_ok=True)
     t_path.mkdir(parents=True, exist_ok=True)
 
-    safe_name = Path(raw_filename).name.strip() or "uploaded_dataset.xlsx"
-    temp_file = t_path / f".upload_{os.getpid()}_{int(time.time() * 1000)}_{safe_name}"
+    original_name = Path(raw_filename).name
+    safe_name = original_name.strip() or "uploaded_dataset.xlsx"
+    fd, temp_name = tempfile.mkstemp(prefix=".upload_", dir=t_path)
+    temp_file = Path(temp_name)
     temp_zip: Path | None = None
 
     hasher = hashlib.sha256()
@@ -2563,7 +2614,7 @@ def save_uploaded_stream_to_input(
     chunk_size = 65536
 
     try:
-        with temp_file.open("wb") as out_f:
+        with os.fdopen(fd, "wb") as out_f:
             while bytes_read < content_length:
                 to_read = min(chunk_size, content_length - bytes_read)
                 chunk = stream.read(to_read)
@@ -2585,10 +2636,11 @@ def save_uploaded_stream_to_input(
                         }
                     )
 
+        if bytes_read != content_length:
+            raise DataValidationError(f"Файл «{safe_name}» получен не полностью.")
         raw_sha256 = hasher.hexdigest()
         raw_size = temp_file.stat().st_size
         new_sha256 = raw_sha256
-        new_size = raw_size
 
         fmt = validate_source_file(temp_file, display_name=safe_name)
         first_plot = next(
@@ -2605,14 +2657,43 @@ def save_uploaded_stream_to_input(
             magic = probe.read(4)
         is_already_archive = magic.startswith((b"\x1f\x8b", b"PK\x03\x04", b"PK\x05\x06"))
 
+        original_format = fmt
+        if magic.startswith(b"\x1f\x8b"):
+            original_format += ".gz"
+        elif is_already_archive:
+            if fmt == "xlsx":
+                with zipfile.ZipFile(temp_file) as book:
+                    if not _is_xlsx_namelist(book.namelist()):
+                        original_format += ".zip"
+            else:
+                original_format += ".zip"
+
+        def finish(sha, existing=None):
+            with open_import_db(db_path) if db_path is not None else nullcontext() as db:
+                if db is not None:
+                    db.execute("""
+                        INSERT INTO input_origins(sha256, original_name, original_format)
+                        SELECT ?, ?, ? WHERE NOT ? OR NOT EXISTS (
+                            SELECT 1 FROM import_history WHERE sha256=?
+                        ) ON CONFLICT(sha256) DO NOTHING
+                    """, (sha, original_name if valid_original_name(original_name) else None,
+                          original_format, existing is not None, sha))
+                if existing is not None:
+                    return existing, sha, True
+                stored_format = fmt + ".zip" if was_compressed else original_format
+                dest = _store_upload(file_to_store, in_path, dest_name, sha + "." + stored_format)
+                return dest, sha, False
+
         file_to_store = temp_file
         dest_name = safe_name
         was_compressed = False
-        if not is_already_archive and fmt in COMPRESSIBLE_FORMATS:
+        compressible = not is_already_archive and fmt in COMPRESSIBLE_FORMATS
+        if compressible:
             # Сначала проверяем, нет ли в input/ уже сжатого .zip с тем же исходным содержимым
             for existing in in_path.iterdir():
                 if (
                     not existing.is_file()
+                    or existing.is_symlink()
                     or existing.name.startswith(".")
                     or existing.suffix.lower() != ".zip"
                 ):
@@ -2631,10 +2712,20 @@ def save_uploaded_stream_to_input(
                                 inner_hasher.update(buf)
                         if inner_hasher.hexdigest() == raw_sha256:
                             existing_sha = _get_cached_sha256(existing)
-                            return existing, existing_sha, True
-                except (zipfile.BadZipFile, OSError, zlib.error):
+                            return finish(existing_sha, existing)
+                except (zipfile.BadZipFile, OSError, RuntimeError, zlib.error):
                     continue
 
+        for existing in in_path.iterdir():
+            if not existing.is_file() or existing.is_symlink() or existing.name.startswith("."):
+                continue
+            if compressible and existing.suffix.lower() != "." + fmt:
+                continue
+            existing_st = existing.stat()
+            if existing_st.st_size == raw_size and _get_cached_sha256(existing, existing_st) == raw_sha256:
+                return finish(raw_sha256, existing)
+
+        if compressible:
             if progress_cb is not None:
                 progress_cb(
                     {
@@ -2644,29 +2735,32 @@ def save_uploaded_stream_to_input(
                         "bytes_total": content_length,
                     }
                 )
-            dest_name = f"{safe_name}.zip"
-            temp_zip = t_path / f".upload_{os.getpid()}_{int(time.time() * 1000)}_{dest_name}"
-            new_sha256, new_size = _compress_file_to_deterministic_zip(
-                temp_file, safe_name, temp_zip
-            )
-            file_to_store = temp_zip
-            was_compressed = True
-
-        # Проверяем файлы такого же размера в input/ по SHA-256, чтобы не плодить дубликаты
-        if not was_compressed:
-            for existing in in_path.iterdir():
-                if not existing.is_file() or existing.name.startswith("."):
-                    continue
-                existing_st = existing.stat()
-                if existing_st.st_size == new_size:
-                    existing_sha = _get_cached_sha256(existing, existing_st)
-                    if existing_sha == new_sha256:
-                        return existing, new_sha256, True
+            temp_zip = temp_file.with_name(temp_file.name + ".zip")
+            try:
+                new_sha256, _ = _compress_file_to_deterministic_zip(temp_file, safe_name, temp_zip)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSPC, getattr(errno, "EDQUOT", errno.ENOSPC)):
+                    raise
+                temp_zip.unlink(missing_ok=True)
+                temp_zip = None
+                if safe_name.startswith("."):
+                    dest_name = raw_sha256 + "." + fmt
+                elif Path(safe_name).suffix.lower() != "." + fmt:
+                    dest_name = safe_name + "." + fmt
+            else:
+                dest_name = f"{safe_name}.zip"
+                file_to_store = temp_zip
+                was_compressed = True
 
         # Если файла с таким содержимым в input/ ещё нет — переносим в input/
-        dest = _unique_input_path(in_path, dest_name)
-        os.replace(file_to_store, dest)
-        return dest, new_sha256, False
+        try:
+            return finish(new_sha256)
+        except sqlite3.OperationalError as error:
+            full = (getattr(error, "sqlite_errorname", None) == "SQLITE_FULL"
+                    or str(error) == "database or disk is full")
+            if full and compressible and not was_compressed and temp_file.exists():
+                _store_upload(temp_file, in_path, dest_name, raw_sha256 + "." + fmt)
+            raise
     finally:
         temp_file.unlink(missing_ok=True)
         if temp_zip is not None:

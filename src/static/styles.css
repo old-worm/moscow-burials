@@ -882,6 +882,10 @@ td.persons-cell:hover .copy-block-btn,
   }
   .header-right {
     flex-wrap: wrap;
+    max-width: 100%;
+  }
+  .meta-badge {
+    white-space: normal;
   }
 }
 .import-panel {
@@ -1043,6 +1047,7 @@ td.persons-cell:hover .copy-block-btn,
   display: flex;
 }
 @media (max-width: 760px) {
+  .import-header { flex-wrap: wrap; gap: 10px; }
   .upload-row { grid-template-columns: 1fr; }
 }
 .progress-box {
@@ -1262,6 +1267,8 @@ td.persons-cell:hover .copy-block-btn,
   color: var(--muted-fg);
   border: 1px solid var(--input);
 }
+#inputDirPathHint { overflow-wrap: anywhere; }
+.sources-scroll { overflow-x: auto; }
 table.sources-table {
   width: 100%;
   border-collapse: collapse;
@@ -1288,6 +1295,31 @@ table.sources-table th {
   font-weight: 600;
   color: var(--muted-fg);
   text-transform: uppercase;
+}
+.source-actions {
+  display: grid;
+}
+.source-actions > * + * {
+  margin-top: 5px;
+}
+.source-actions .btn, .import-thanks {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12.5px;
+}
+.import-thanks {
+  overflow: hidden;
+  line-height: 30px;
+  text-align: center;
+  font-weight: 600;
+  color: #235d38;
+}
+.btn-share-import {
+  color: #235d38;
+  border-color: #aad0af;
+}
+.btn-share-import:hover:not(:disabled) {
+  background: #e7f5e9;
 }
 .btn-danger-outline {
   background: #fff;

@@ -6,6 +6,7 @@
   <title>Поиск захоронений Москвы — Реестр data.mos.ru (64023)</title>
   <link rel="icon" type="image/svg+xml" href="/coat_of_arms.svg" />
   <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/update-banner.css" />
 </head>
 <body>
   <div id="serverStoppedOverlay" class="server-stopped-overlay">
@@ -22,7 +23,7 @@
   <div id="dropOverlay" class="drop-overlay">
     <div>
       <div>Отпустите файл для загрузки и импорта в базу данных</div>
-      <div style="font-size: 13px; font-weight: 400; margin-top: 6px; opacity: 0.8;">Поддерживаются форматы .xlsx, .json, .csv, .xml, а также архивы .zip и .gz (текстовые выгрузки сжимаются в .zip в input/)</div>
+      <div style="font-size: 13px; font-weight: 400; margin-top: 6px; opacity: 0.8;">Поддерживаются форматы .xlsx, .json, .csv, .xml, а также архивы .zip и .gz (при наличии места текстовые выгрузки сжимаются в .zip в input/)</div>
     </div>
   </div>
   <div class="container">
@@ -40,6 +41,25 @@
         <button type="button" class="btn btn-outline btn-shutdown" id="shutdownBtn" title="Остановить локальный сервер и завершить работу программы">Выход</button>
       </div>
     </header>
+    <aside id="updateBanner" class="update-banner" aria-label="Обновление приложения" hidden>
+      <div class="update-summary" role="status">
+        <strong>Доступна новая версия программы</strong>
+        <span class="update-versions">Версия {{APP_VERSION}} <span aria-label="до">→</span> <b id="updateVersion"></b></span>
+      </div>
+      <div class="update-actions">
+        <a class="banner-primary" href="https://github.com/old-worm/moscow-burials/releases/latest" target="_blank" rel="noopener noreferrer">Скачать обновление <span aria-hidden="true">↗</span></a>
+        <button type="button" id="skipUpdate">Пропустить</button>
+      </div>
+    </aside>
+
+    <aside id="shareBanner" class="update-banner share-banner" aria-labelledby="shareTitle" hidden>
+      <strong id="shareTitle">Поделитесь файлом <span>с данными</span> <span>о захоронениях</span> <span>с автором</span> программы!</strong>
+      <div class="update-actions">
+        <button type="button" class="banner-primary" id="shareDataset" title="Поделиться с автором программы">Поделиться</button>
+        <button type="button" id="declineDataset">Не хочу</button>
+      </div>
+    </aside>
+    <div id="shareFeedback" role="status" aria-atomic="true"></div>
 
     <main class="app-main">
     <div id="pageLoader" class="page-loader" role="status" aria-live="polite">
@@ -96,21 +116,23 @@
           </div>
           <button type="button" class="btn btn-outline" id="openInputDirBtn" style="height: 30px; padding: 0 12px; font-size: 12.5px;" title="Открыть папку input/ в системном файловом менеджере (Finder / Проводник)">Открыть папку input/</button>
         </div>
-        <table class="sources-table">
-          <thead>
-            <tr>
-              <th>Файл</th>
-              <th>Размер</th>
-              <th>Записей в файле</th>
-              <th>Дата актуальности данных</th>
-              <th>Статус</th>
-              <th style="text-align: right;">Действие</th>
-            </tr>
-          </thead>
-          <tbody id="sourcesTableBody">
-            <tr><td colspan="6" style="color: var(--muted-fg);">Загрузка списка файлов...</td></tr>
-          </tbody>
-        </table>
+        <div class="sources-scroll" role="region" aria-label="Файлы для импорта" tabindex="0">
+          <table class="sources-table">
+            <thead>
+              <tr>
+                <th>Файл</th>
+                <th>Размер</th>
+                <th>Записей в файле</th>
+                <th>Дата актуальности данных</th>
+                <th>Статус</th>
+                <th style="text-align: right;">Действие</th>
+              </tr>
+            </thead>
+            <tbody id="sourcesTableBody">
+              <tr><td colspan="6" style="color: var(--muted-fg);">Загрузка списка файлов...</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -488,6 +510,7 @@
     </footer>
   </div>
 
+  <script src="/static/update-banner.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
