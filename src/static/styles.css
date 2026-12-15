@@ -853,8 +853,105 @@ td.persons-cell:hover .copy-block-btn,
   color: var(--muted-fg);
 }
 .empty-state.not-found {
-  color: #dc2626;
-  font-weight: 500;
+  padding: 32px 16px 28px;
+}
+.not-found-box {
+  max-width: 620px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+}
+.not-found-icon {
+  box-sizing: content-box;
+  padding: 11px;
+  margin-bottom: 12px;
+  border-radius: 999px;
+  background: var(--muted);
+  color: var(--muted-fg);
+}
+.not-found-title {
+  color: var(--fg);
+  font-size: 15px;
+  font-weight: 600;
+  text-wrap: balance;
+}
+#statusText:focus {
+  outline: none;
+}
+.not-found-text {
+  margin: 6px 0 0;
+  max-width: 480px;
+  color: var(--muted-fg);
+  text-wrap: balance;
+}
+.no-surname-hint {
+  margin-top: 20px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 12px 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  text-align: left;
+}
+.no-surname-hint-icon {
+  flex-shrink: 0;
+  min-width: 18px;
+  align-self: flex-start;
+  margin-top: 1px;
+  color: var(--muted-fg);
+}
+.no-surname-hint-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted-fg);
+}
+.no-surname-hint-text strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+.no-surname-hint-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.no-surname-hint-actions .btn {
+  height: 32px;
+  padding: 0 14px;
+  font-size: 12.5px;
+}
+.no-surname-hint.stacked {
+  flex-wrap: wrap;
+}
+.no-surname-hint.stacked .no-surname-hint-text {
+  flex-basis: calc(100% - 30px);
+}
+.no-surname-hint.stacked .no-surname-hint-actions {
+  width: 100%;
+  padding-left: 30px;
+  justify-content: flex-start;
+}
+@media (max-width: 640px) {
+  .no-surname-hint {
+    flex-wrap: wrap;
+  }
+  .no-surname-hint-text {
+    flex-basis: calc(100% - 30px);
+  }
+  .no-surname-hint-actions,
+  .no-surname-hint.stacked .no-surname-hint-actions {
+    width: 100%;
+    padding-left: 0;
+  }
+  .no-surname-hint-actions .btn {
+    flex: 1;
+  }
 }
 .error-banner {
   background: #fef2f2;

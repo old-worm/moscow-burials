@@ -897,7 +897,13 @@ function restoreFormFromUrl() {
   return { hasFilter, initOffset };
 }
 
+// Поиск запущен кнопкой «Искать без фамилии»: пустой результат показывается как
+// «Без фамилии тоже ничего не найдено», фокус переходит на строку статуса
+let searchFromHint = false;
+
 async function runSearch(offsetVal = 0) {
+  const fromHint = searchFromHint;
+  searchFromHint = false;
   currentOffset = offsetVal;
   const errBanner = document.getElementById("errorBanner");
   errBanner.style.display = "none";
@@ -912,6 +918,13 @@ async function runSearch(offsetVal = 0) {
   const searchBtn = document.getElementById("searchBtn");
   searchBtn.disabled = true;
   searchBtn.textContent = "Поиск...";
+  const setHintButtonsDisabled = disabled => {
+    document.querySelectorAll(".no-surname-hint button").forEach(b => {
+      b.disabled = disabled;
+      if (!disabled && b.dataset.label) b.textContent = b.dataset.label;
+    });
+  };
+  setHintButtonsDisabled(true);
 
   try {
     const res = await fetch(`/api/search?${params.toString()}`);
@@ -920,7 +933,13 @@ async function runSearch(offsetVal = 0) {
       throw new Error(data.error || "Ошибка поискового запроса");
     }
     hideServerStoppedOverlay();
-    renderResults(data);
+    renderResults(data, params, fromHint);
+    if (fromHint) {
+      // Нажатая кнопка удалена вместе с таблицей: фокус — на итог поиска
+      const statusText = document.getElementById("statusText");
+      statusText.setAttribute("tabindex", "-1");
+      statusText.focus({ preventScroll: true });
+    }
   } catch (err) {
     if (err instanceof TypeError) {
       showServerStoppedOverlay(false);
@@ -932,6 +951,7 @@ async function runSearch(offsetVal = 0) {
   } finally {
     searchBtn.disabled = false;
     searchBtn.textContent = "Найти";
+    setHintButtonsDisabled(false);
   }
 }
 
@@ -949,6 +969,8 @@ function splitPersonDisplay(p) {
 }
 
 const COPY_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>`;
+const SEARCH_X_ICON_SVG = `<svg class="not-found-icon" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><path d="m21 21-4.3-4.3"></path><path d="m13.5 8.5-5 5"></path><path d="m8.5 8.5 5 5"></path></svg>`;
+const INFO_ICON_SVG = `<svg class="no-surname-hint-icon" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><path d="M12 16v-4"></path><path d="M12 8h.01"></path></svg>`;
 const CHECK_ICON_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
 
 async function copyTextToClipboard(text, btn) {
@@ -989,7 +1011,52 @@ async function copyTextToClipboard(text, btn) {
   }
 }
 
-function renderResults(data) {
+// Поля ФИО запроса, искавшиеся в обычном режиме: первое слово там считается
+// фамилией, поэтому имя и отчество без фамилии не находятся. Если первое слово —
+// «*» (любая фамилия), режим «Без фамилии» результата не изменит
+function surnameModeFields(params) {
+  return [1, 2].filter(idx => {
+    const words = (params.get(`fio${idx}`) || "").trim().split(/\s+/);
+    return words[0] !== "" && words[0] !== "*" && !params.has(`mode${idx}`);
+  });
+}
+
+// Подсказка под пустым результатом: повторить поиск в режиме «Без фамилии».
+// Кнопка на каждое поле ФИО в обычном режиме; если в запросе оба ФИО, кнопка
+// называет поле, которое переключит
+function appendNoSurnameHint(container, fields, bothPersons) {
+  const box = document.createElement("div");
+  // Две кнопки не помещаются рядом с текстом: переносятся под него
+  box.className = fields.length > 1 ? "no-surname-hint stacked" : "no-surname-hint";
+  box.innerHTML = `${INFO_ICON_SVG}<div class="no-surname-hint-text"></div><div class="no-surname-hint-actions"></div>`;
+  const text = box.querySelector(".no-surname-hint-text");
+  const title = document.createElement("strong");
+  title.textContent = bothPersons
+    ? "В обычном поиске первое слово ФИО — фамилия."
+    : "В обычном поиске первое слово — фамилия.";
+  text.append(title, " ", bothPersons
+    ? "Если в каком-то ФИО фамилии нет, ищите его без фамилии."
+    : "Если введены только имя и отчество, ищите без фамилии.");
+  const actions = box.querySelector(".no-surname-hint-actions");
+  for (const idx of fields) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "btn btn-primary";
+    btn.textContent = bothPersons ? `Искать ФИО ${idx} без фамилии` : "Искать без фамилии";
+    btn.dataset.label = btn.textContent;
+    btn.addEventListener("click", () => {
+      if (!validateAllDateInputs()) return;
+      setRadioValue(`mode${idx}`, "prefix_no_surname");
+      btn.textContent = "Поиск...";
+      searchFromHint = true;
+      runSearch(0);
+    });
+    actions.appendChild(btn);
+  }
+  container.appendChild(box);
+}
+
+function renderResults(data, params, fromHint = false) {
   const tbody = document.getElementById("resultsBody");
   const statusBar = document.getElementById("statusBar");
   const statusText = document.getElementById("statusText");
@@ -1011,7 +1078,23 @@ function renderResults(data) {
     nextBtn.disabled = true;
     exportBtn.disabled = true;
     statusBarBottom.style.display = "none";
-    tbody.innerHTML = `<tr><td colspan="3" class="empty-state not-found">Участков по заданным условиям не найдено. Попробуйте сократить слова до начала, убрать отчество или даты: в реестре встречаются опечатки и сокращения.</td></tr>`;
+    tbody.innerHTML = `
+      <tr><td colspan="3" class="empty-state not-found">
+        <div class="not-found-box">
+          ${SEARCH_X_ICON_SVG}
+          <div class="not-found-title">${fromHint
+            ? "Без фамилии тоже ничего не найдено"
+            : "Участков по заданным условиям не найдено"}</div>
+          <p class="not-found-text">${fromHint
+            ? "В этом режиме слова ищутся в любом месте ФИО. Попробуйте сократить их до начала или убрать даты: в реестре встречаются опечатки и сокращения."
+            : "Попробуйте сократить слова до начала, убрать отчество или даты: в реестре встречаются опечатки и сокращения."}</p>
+        </div>
+      </td></tr>`;
+    const fields = currentOffset === 0 && params ? surnameModeFields(params) : [];
+    if (fields.length) {
+      const bothPersons = Boolean(params.get("fio1") && params.get("fio2"));
+      appendNoSurnameHint(tbody.querySelector(".not-found-box"), fields, bothPersons);
+    }
     return;
   }
 
