@@ -39,6 +39,7 @@ from src.importer import (
     list_input_sources,
     save_uploaded_stream_to_input,
 )
+from src.legacy_urls import legacy_redirect_target, make_cemetery_lookup
 from src.map_data import load_cemetery_geometry
 from src.models import PersonFilter, SearchQuery
 from src.parser import format_coord, format_display_inscription
@@ -665,6 +666,20 @@ def create_http_server(
             nonlocal cached_meta
             parsed = urlparse(self.path)
             route = parsed.path
+
+            legacy_target = legacy_redirect_target(
+                route,
+                parse_qs(parsed.query, keep_blank_values=True),
+                make_cemetery_lookup(resolved_db),
+            )
+            if legacy_target is not None:
+                self._send_bytes(
+                    b"",
+                    "text/plain; charset=utf-8",
+                    status=HTTPStatus.FOUND,
+                    extra_headers={"Location": legacy_target, "Cache-Control": "no-store"},
+                )
+                return
 
             if route in STATIC_ROUTES:
                 rel_path, content_type = STATIC_ROUTES[route]

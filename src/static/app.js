@@ -1198,7 +1198,7 @@ function renderResults(data, params, fromHint = false) {
           ${placeHtml}
           ${areaHtml}
           ${coordHtml}
-          <div>global_id: <code>${plot.global_id}</code></div>
+          <div>global_id: <a class="gid-link" href="/?global_id=${plot.global_id}" target="_blank" rel="noopener" title="Открыть участок в поиске в новой вкладке"><code>${plot.global_id}</code></a></div>
         </div>
       </td>
       <td class="persons-cell">${personsHtml}</td>
