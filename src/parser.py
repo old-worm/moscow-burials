@@ -5,10 +5,7 @@ from __future__ import annotations
 import calendar
 import datetime
 import functools
-import json
-import math
 import re
-from typing import Any
 import unicodedata
 
 from src.models import ParsedPerson
@@ -845,162 +842,20 @@ def parse_inscription_line(raw_line: str) -> ParsedPerson:
     )
 
 
-def _polygon_ring_area_m2(ring: list[list[float]]) -> float:
-    """Вычисляет приближённую площадь кольца полигона WGS84 в квадратных метрах.
+COORD_DISPLAY_DECIMALS = 6
+"""Знаков после запятой в координатах для ссылок и вывода (около 10 см); в базе — без округления."""
+
+
+def format_coord(value: float) -> str:
+    """Форматирует координату для ссылок на карты и вывода.
 
     Args:
-        ring: Список координатных пар [lon, lat] внешнего контура полигона.
+        value: Долгота или широта в градусах.
 
     Returns:
-        Приближённая площадь полигона в квадратных метрах (0.0 при некорректных данных).
+        Строка с COORD_DISPLAY_DECIMALS знаками после запятой.
     """
-    if len(ring) < 3:
-        return 0.0
-    try:
-        lat0_rad = math.radians(float(ring[0][1]))
-        m_per_deg_lat = 111_132.92
-        m_per_deg_lon = 111_412.84 * math.cos(lat0_rad)
-
-        area = 0.0
-        n = len(ring)
-        for i in range(n):
-            x1 = float(ring[i][0]) * m_per_deg_lon
-            y1 = float(ring[i][1]) * m_per_deg_lat
-            x2 = float(ring[(i + 1) % n][0]) * m_per_deg_lon
-            y2 = float(ring[(i + 1) % n][1]) * m_per_deg_lat
-            area += x1 * y2 - x2 * y1
-        return abs(area) * 0.5
-    except (ValueError, TypeError, IndexError):
-        return 0.0
-
-
-def _polygon_ring_centroid(
-    ring: list[list[float]],
-) -> tuple[float | None, float | None]:
-    """Вычисляет приближённый центроид (lon, lat) внешнего кольца полигона.
-
-    Args:
-        ring: Список вершин [lon, lat] кольца полигона.
-
-    Returns:
-        Кортеж (lon, lat), округлённый до 6 знаков, или (None, None).
-    """
-    if not ring:
-        return None, None
-    pts = ring[:-1] if len(ring) > 1 and ring[0] == ring[-1] else ring
-    if not pts:
-        return None, None
-    try:
-        lon = round(sum(float(pt[0]) for pt in pts) / len(pts), 6)
-        lat = round(sum(float(pt[1]) for pt in pts) / len(pts), 6)
-        return lon, lat
-    except (ValueError, TypeError, IndexError):
-        return None, None
-
-
-def _parse_geo_obj(raw: dict[str, Any] | str | None) -> dict[str, Any] | None:
-    """Преобразует словарь или строковую сериализацию geoData (JSON или Apache POI) в dict.
-
-    Args:
-        raw: Словарь GeoJSON или строковое представление геометрии.
-
-    Returns:
-        Разобранный словарь с ключами 'type' и 'coordinates' либо None.
-    """
-    if isinstance(raw, dict):
-        return raw
-    if not isinstance(raw, str):
-        return None
-    s = raw.strip()
-    if not s:
-        return None
-    if s.startswith('{"') or s.startswith("{ "):
-        try:
-            obj = json.loads(s)
-            return obj if isinstance(obj, dict) else None
-        except json.JSONDecodeError:
-            pass
-    c_idx = s.find("coordinates=")
-    if c_idx != -1:
-        r_idx = s.rfind("]")
-        if r_idx > c_idx:
-            try:
-                coords = json.loads(s[c_idx + 12 : r_idx + 1])
-            except json.JSONDecodeError:
-                return None
-            gtype = "Polygon"
-            t_idx = s.find("type=", r_idx)
-            if t_idx == -1:
-                t_idx = s.find("type=")
-            if t_idx != -1:
-                tail = s[t_idx + 5 :].rstrip("}")
-                gtype = tail.split(",", 1)[0].strip()
-            return {"type": gtype, "coordinates": coords}
-    return None
-
-
-def extract_geo_info(
-    geo_data: dict[str, Any] | str | None,
-    geodata_center: dict[str, Any] | str | None = None,
-) -> tuple[float | None, float | None, float | None]:
-    """Извлекает координаты (lon, lat) и площадь (area) из полей geoData / geodata_center.
-
-    Поддерживает как словари GeoJSON, так и строковое представление Apache POI из .xlsx/.csv.
-
-    Args:
-        geo_data: Поле geoData (Polygon / MultiPolygon / Point).
-        geodata_center: Поле geodata_center (Point).
-
-    Returns:
-        Кортеж (lon, lat, area).
-    """
-    lon: float | None = None
-    lat: float | None = None
-    area: float | None = None
-
-    center_obj = _parse_geo_obj(geodata_center)
-    if isinstance(center_obj, dict):
-        coords = center_obj.get("coordinates")
-        if isinstance(coords, list) and len(coords) >= 2:
-            try:
-                lon = round(float(coords[0]), 6)
-                lat = round(float(coords[1]), 6)
-            except (ValueError, TypeError):
-                lon, lat = None, None
-
-    geo_obj = _parse_geo_obj(geo_data)
-    if isinstance(geo_obj, dict):
-        gtype = geo_obj.get("type")
-        coords = geo_obj.get("coordinates")
-        if gtype == "Point" and isinstance(coords, list) and len(coords) >= 2:
-            if lon is None:
-                try:
-                    lon = round(float(coords[0]), 6)
-                    lat = round(float(coords[1]), 6)
-                except (ValueError, TypeError):
-                    lon, lat = None, None
-        elif gtype == "Polygon" and isinstance(coords, list) and coords:
-            outer = coords[0]
-            if isinstance(outer, list) and outer:
-                if lon is None:
-                    lon, lat = _polygon_ring_centroid(outer)
-                raw_area = _polygon_ring_area_m2(outer)
-                if raw_area > 0:
-                    area = round(raw_area, 2)
-        elif gtype == "MultiPolygon" and isinstance(coords, list) and coords:
-            total_area = 0.0
-            first_ring = None
-            for poly in coords:
-                if isinstance(poly, list) and poly and isinstance(poly[0], list):
-                    if first_ring is None:
-                        first_ring = poly[0]
-                    total_area += _polygon_ring_area_m2(poly[0])
-            if lon is None and first_ring:
-                lon, lat = _polygon_ring_centroid(first_ring)
-            if total_area > 0:
-                area = round(total_area, 2)
-
-    return lon, lat, area
+    return f"{value:.{COORD_DISPLAY_DECIMALS}f}"
 
 
 def build_extra_map_urls(
@@ -1013,14 +868,15 @@ def build_extra_map_urls(
         lat: Широта участка (если известна).
 
     Returns:
-        Кортеж (google_url, osm_url, nakarte_url).
+        Кортеж (google_url, osm_url, nakarte_url); координаты — по format_coord.
     """
     if lon is None or lat is None:
         return None, None, None
-    google_url = f"https://www.google.com/maps?q={lat},{lon}&ll={lat},{lon}&z=18"
-    osm_url = f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=19/{lat}/{lon}"
+    lon_s, lat_s = format_coord(lon), format_coord(lat)
+    google_url = f"https://www.google.com/maps?q={lat_s},{lon_s}&ll={lat_s},{lon_s}&z=18"
+    osm_url = f"https://www.openstreetmap.org/?mlat={lat_s}&mlon={lon_s}#map=19/{lat_s}/{lon_s}"
     nakarte_url = (
-        f"https://nakarte.me/#m=18/{lat}/{lon}&l=I&r={lat}/{lon}/{lat}°%20{lon}°"
+        f"https://nakarte.me/#m=18/{lat_s}/{lon_s}&l=I&r={lat_s}/{lon_s}/{lat_s}°%20{lon_s}°"
     )
     return google_url, osm_url, nakarte_url
 
@@ -1036,16 +892,17 @@ def build_urls(
         lat: Широта участка (если известна).
 
     Returns:
-        Кортеж (ya_url, google_url).
+        Кортеж (ya_url, google_url); координаты — по format_coord.
     """
     _ = global_id
     if lon is None or lat is None:
         return None, None
+    lon_s, lat_s = format_coord(lon), format_coord(lat)
     ya_url = (
-        f"https://yandex.ru/maps/?ll={lon}%2C{lat}"
-        f"&lang=ru&mode=search&text={lat}%2C{lon}&z=17"
+        f"https://yandex.ru/maps/?ll={lon_s}%2C{lat_s}"
+        f"&lang=ru&mode=search&text={lat_s}%2C{lon_s}&z=17"
     )
-    google_url = f"https://www.google.com/maps?q={lat},{lon}&ll={lat},{lon}&z=18"
+    google_url = f"https://www.google.com/maps?q={lat_s},{lon_s}&ll={lat_s},{lon_s}&z=18"
     return ya_url, google_url
 
 

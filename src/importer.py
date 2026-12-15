@@ -33,15 +33,13 @@ from src.db import (
     open_search_db,
     rebuild_fts_indexes,
 )
-from src.geometry import encode_ring, extract_outer_ring
+from src.geometry import encode_ring, extract_plot_geometry, parse_geo_obj
 from src.models import ImportStats, PlotRecord
 from src.sharing_policy import valid_original_name
 from src.parser import (
     deduplicate_inscriptions,
     clean_inscription_line,
     clean_text,
-    _parse_geo_obj,
-    extract_geo_info,
     inscription_compare_key,
     normalize_text,
     parse_grave_type,
@@ -647,8 +645,7 @@ def _build_plot_record(
     cemetery_code, plot_section = parse_place_number(place_number)
     geo_data = _geo_in_range(fields.get("geoData"))
     geo_center = _geo_in_range(fields.get("geodata_center"))
-    lon, lat, area = extract_geo_info(geo_data, geo_center)
-    outer_ring = extract_outer_ring(geo_data)
+    geometry = extract_plot_geometry(geo_data, geo_center)
 
     return PlotRecord(
         global_id=global_id,
@@ -659,10 +656,10 @@ def _build_plot_record(
         grave_type=grave_type,
         has_tombstone=has_tombstone,
         inscriptions=inscriptions,
-        lon=lon,
-        lat=lat,
-        area=area,
-        ring=encode_ring(outer_ring) if outer_ring is not None else None,
+        lon=geometry.lon,
+        lat=geometry.lat,
+        area=geometry.area,
+        ring=encode_ring(geometry.ring) if geometry.ring is not None else None,
     )
 
 
@@ -1313,7 +1310,7 @@ def _geo_in_range(raw: Any) -> Any:
     Returns:
         Разобранный словарь геометрии, исходное значение, если его не разобрать, или None.
     """
-    obj = _parse_geo_obj(raw)
+    obj = parse_geo_obj(raw)
     if obj is None:
         return raw
     return obj if _coords_in_range(obj.get("coordinates")) else None
@@ -1340,7 +1337,9 @@ def _coords_in_range(coords: Any) -> bool:
     return all(_coords_in_range(c) for c in coords)
 
 
-def _split_closed_rings(points: list[list[float]]) -> list[list[list[float]]]:
+def _split_closed_rings(
+    points: list[list[float]], short: list[list[list[float]]] | None = None
+) -> list[list[list[float]]]:
     """Делит последовательность вершин на кольца по точке замыкания.
 
     Кольцо заканчивается, когда вершина повторяет его первую вершину. Задвоенные подряд
@@ -1354,6 +1353,8 @@ def _split_closed_rings(points: list[list[float]]) -> list[list[list[float]]]:
 
     Args:
         points: Вершины [lon, lat] подряд, как их перечисляет плоский XML.
+        short: Если задан, сюда дописываются отброшенные непустые кольца (и хвост) меньше
+            чем из трёх разных вершин.
 
     Returns:
         Список колец; каждое кольцо — список вершин [lon, lat].
@@ -1366,6 +1367,8 @@ def _split_closed_rings(points: list[list[float]]) -> list[list[list[float]]]:
     def close(ring: list[list[float]]) -> None:
         if len({tuple(v) for v in ring}) >= 3:
             rings.append(ring)
+        elif ring and short is not None:
+            short.append(ring)
 
     for pt in points:
         if current and pt == current[-1]:
@@ -1477,7 +1480,9 @@ def _xml_geo_to_obj(elem: ET.Element) -> dict[str, Any] | None:
     Вложенные <coordinates> тоже поддерживаются: берутся все листовые значения
     по порядку. Кольца восстанавливаются по точке замыкания; в MultiPolygon кольцо,
     лежащее внутри внешнего кольца уже собранного полигона, — его дыра, остальные
-    кольца — отдельные полигоны.
+    кольца — отдельные полигоны. Если ни одного кольца из трёх и более разных вершин
+    нет, Polygon возвращается одним кольцом из всего списка вершин, MultiPolygon — с
+    первым коротким кольцом: контура у них не будет, но будет центр, как у JSON.
 
     Args:
         elem: Элемент geoData или geodata_center.
@@ -1505,13 +1510,18 @@ def _xml_geo_to_obj(elem: ET.Element) -> dict[str, Any] | None:
 
     if gtype == "Point":
         return {"type": "Point", "coordinates": points[0]}
+    short: list[list[list[float]]] = []
+    rings = _split_closed_rings(points, short)
+    if not rings and short:
+        # Все кольца — меньше чем из трёх разных вершин. Как в JSON, геометрия не
+        # пропадает: Polygon читается одним кольцом из всего списка (так его записал бы
+        # JSON с единственным кольцом: A, B, A, C — вырожденный контур из трёх вершин),
+        # у MultiPolygon остаётся первое кольцо. Центр даст extract_plot_geometry.
+        rings = [points] if gtype == "Polygon" else short[:1]
     if gtype == "Polygon":
-        return {"type": "Polygon", "coordinates": _split_closed_rings(points)}
+        return {"type": "Polygon", "coordinates": rings}
     if gtype == "MultiPolygon":
-        return {
-            "type": "MultiPolygon",
-            "coordinates": _group_rings_into_polygons(_split_closed_rings(points)),
-        }
+        return {"type": "MultiPolygon", "coordinates": _group_rings_into_polygons(rings)}
     return None
 
 

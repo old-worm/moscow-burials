@@ -12,7 +12,7 @@ import sys
 from src.db import DEFAULT_DB_PATH, clear_db, ensure_db_initialized, migrate_legacy_db_file
 from src.importer import import_file
 from src.models import PersonFilter, SearchQuery
-from src.parser import format_display_inscription
+from src.parser import format_coord, format_display_inscription
 from src.search import search_plots
 
 logger = logging.getLogger(__name__)
@@ -364,7 +364,7 @@ def _run_search(args: argparse.Namespace) -> int:
         sec_info = f" | Уч.: {plot.plot_section}" if plot.plot_section else ""
         area_info = f" | Площадь: {plot.area} м²" if plot.area is not None else ""
         coords_info = (
-            f" | Коорд.: {plot.lat}, {plot.lon}"
+            f" | Коорд.: {format_coord(plot.lat)}, {format_coord(plot.lon)}"
             if plot.lat is not None and plot.lon is not None
             else ""
         )

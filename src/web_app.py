@@ -41,7 +41,7 @@ from src.importer import (
 )
 from src.map_data import load_cemetery_geometry
 from src.models import PersonFilter, SearchQuery
-from src.parser import format_display_inscription
+from src.parser import format_coord, format_display_inscription
 from src.search import NAME_VARIANT_LEVELS, get_db_meta, search_plots
 from src.panels import Panels
 from src.sharing_pacing import pause_compression_during_import
@@ -271,8 +271,8 @@ def build_csv_export(db_path: str | Path, query: SearchQuery) -> bytes:
                 plot.plot_section or "",
                 plot.place_number or "",
                 plot.area if plot.area is not None else "",
-                plot.lat if plot.lat is not None else "",
-                plot.lon if plot.lon is not None else "",
+                format_coord(plot.lat) if plot.lat is not None else "",
+                format_coord(plot.lon) if plot.lon is not None else "",
                 inscriptions_str,
                 plot.ya_url or "",
             ]

@@ -8,6 +8,7 @@ import gzip
 import io
 import json
 import logging
+import math
 import shutil
 import sqlite3
 from logging.handlers import RotatingFileHandler
@@ -25,7 +26,12 @@ import zipfile
 from scripts.web import _is_our_server_running, resolve_app_data_dirs
 from src.db import clear_db, ensure_db_initialized, migrate_legacy_db_file
 from src.diag import save_and_reveal_diagnostic_zip, setup_app_logging
-from src.geometry import decode_ring, encode_ring, extract_outer_ring
+from src import geometry
+from src.geometry import (
+    decode_ring,
+    encode_ring,
+    extract_plot_geometry,
+)
 from src.importer import (
     DataValidationError,
     ImportCancelledError,
@@ -41,9 +47,9 @@ from src.importer import (
 from src.models import PersonFilter, SearchQuery
 from src.parser import (
     build_urls,
+    format_coord,
     clean_text,
     deduplicate_inscriptions,
-    extract_geo_info,
     fix_mixed_script_words,
     fold_for_search,
     format_age,
@@ -381,8 +387,10 @@ class ImportMergeAndSearchTest(unittest.TestCase):
         plot = resp.results[0]
         self.assertEqual(plot.place_number, "ЗИ/002/3.3/1667")
         self.assertEqual(plot.plot_section, "3.3")
-        self.assertEqual(plot.lon, 37.646267)
-        self.assertEqual(plot.lat, 55.817819)
+        # Центр хранится без округления; ссылки ниже — с 6 знаками
+        self.assertAlmostEqual(plot.lon, 37.646267, delta=5e-7)
+        self.assertAlmostEqual(plot.lat, 55.817819, delta=5e-7)
+        self.assertNotEqual(plot.lon, round(plot.lon, 6))
         self.assertEqual(plot.area, 1.03)
         self.assertEqual(
             plot.ya_url,
@@ -919,8 +927,10 @@ class ImportMergeAndSearchTest(unittest.TestCase):
             "[37.646275566, 55.817814509], [37.646255936, 55.817816769]]], "
             "type=Polygon}"
         )
-        lon, lat, area = extract_geo_info(poi_geo)
-        self.assertEqual((lon, lat, area), (37.646267, 55.817819, 1.03))
+        lon, lat, area = extract_plot_geometry(poi_geo)[:3]
+        self.assertAlmostEqual(lon, 37.646267, delta=5e-7)
+        self.assertAlmostEqual(lat, 55.817819, delta=5e-7)
+        self.assertEqual(area, 1.03)
 
         # 2. Определение даты из имени файла и игнорирование заглушки 2999-01-01
         self.assertIsNone(detect_source_date("data-64023-2999-01-01.csv"))
@@ -962,7 +972,7 @@ class ImportMergeAndSearchTest(unittest.TestCase):
         pl = r1.results[0]
         # PlaceNumber сохранён из старого, координаты и надпись обновлены из свежего
         self.assertEqual(pl.place_number, "ЗИ/002/2.3/2451")
-        self.assertEqual(pl.lon, 37.646267)
+        self.assertAlmostEqual(pl.lon, 37.646267, delta=5e-7)
         self.assertEqual(len(pl.persons), 1)
         self.assertIn("Белоцкая", pl.persons[0].raw_line)
 
@@ -1998,26 +2008,26 @@ class PlotGeometryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             encode_ring(self.RING[:2])
 
-    def test_extract_outer_ring_formats(self) -> None:
+    def test_plot_geometry_ring_formats(self) -> None:
         """Polygon (dict и строка POI), MultiPolygon (наибольший), Point и мусор."""
         closed = [list(pt) for pt in [*self.RING, self.RING[0]]]
         poly = {"type": "Polygon", "coordinates": [closed]}
-        self.assertEqual(extract_outer_ring(poly), self.RING)
-        self.assertEqual(extract_outer_ring(self._poi(self.RING)), self.RING)
+        self.assertEqual(extract_plot_geometry(poly).ring, self.RING)
+        self.assertEqual(extract_plot_geometry(self._poi(self.RING)).ring, self.RING)
 
         small = [[37.0, 55.0], [37.00001, 55.0], [37.0, 55.00001], [37.0, 55.0]]
         multi = {"type": "MultiPolygon", "coordinates": [[small], [closed]]}
         big = [[37.0, 55.0], [37.001, 55.0], [37.0, 55.001], [37.0, 55.0]]
         multi_big_first = {"type": "MultiPolygon", "coordinates": [[big], [closed]]}
-        self.assertEqual(extract_outer_ring(multi), self.RING)
-        self.assertEqual(len(extract_outer_ring(multi_big_first)), 3)
+        self.assertEqual(extract_plot_geometry(multi).ring, self.RING)
+        self.assertEqual(len(extract_plot_geometry(multi_big_first).ring), 3)
 
         point = {"type": "Point", "coordinates": [37, 55]}
         degenerate = {"type": "Polygon", "coordinates": [[[1, 2]]]}
-        self.assertIsNone(extract_outer_ring(point))
-        self.assertIsNone(extract_outer_ring(degenerate))
-        self.assertIsNone(extract_outer_ring(""))
-        self.assertIsNone(extract_outer_ring(None))
+        self.assertIsNone(extract_plot_geometry(point).ring)
+        self.assertIsNone(extract_plot_geometry(degenerate).ring)
+        self.assertIsNone(extract_plot_geometry("").ring)
+        self.assertIsNone(extract_plot_geometry(None).ring)
 
     def test_xml_flat_geodata_is_imported(self) -> None:
         """XML data.mos.ru: windows-1251, XML 1.1, плоский список <coordinates> в geoData."""
@@ -2272,6 +2282,296 @@ class PlotGeometryTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+
+
+class PlotMetricsTest(unittest.TestCase):
+    """Площадь и центр участка: точность, невыпуклые, самопересекающиеся, дыры, MultiPolygon."""
+
+    LON0, LAT0 = 37.6, 55.8
+    KX, KY = geometry.meters_per_degree(55.8)
+
+    def _deg(self, pts: list[tuple[float, float]]) -> list[list[float]]:
+        """Точки в метрах от (LON0, LAT0) → замкнутое кольцо [lon, lat] в градусах.
+
+        Первая точка должна быть (0, 0): проекция строится от первой вершины.
+        """
+        ring = [[self.LON0 + x / self.KX, self.LAT0 + y / self.KY] for x, y in pts]
+        return [*ring, ring[0]]
+
+    def _m(self, lon: float, lat: float) -> tuple[float, float]:
+        """Градусы → метры от (LON0, LAT0)."""
+        return (lon - self.LON0) * self.KX, (lat - self.LAT0) * self.KY
+
+    def _polygon(self, *rings: list[tuple[float, float]]) -> dict:
+        return {"type": "Polygon", "coordinates": [self._deg(r) for r in rings]}
+
+    @staticmethod
+    def _in_rect(pt: tuple[float, float], x0: float, y0: float, x1: float, y1: float) -> bool:
+        return x0 < pt[0] < x1 and y0 < pt[1] < y1
+
+    def test_small_area_is_exact(self) -> None:
+        """Площадь участка 0,7 × 0,7 м считается без потери точности в больших числах."""
+        geo = self._polygon([(0, 0), (0.7, 0), (0.7, 0.7), (0, 0.7)])
+        part = geometry._Part(geometry._polygons(geo)[0])
+        self.assertAlmostEqual(part.area, 0.49, delta=1e-9)
+        self.assertEqual(extract_plot_geometry(geo).area, 0.49)
+
+    def test_area_real_plot_matches_geodesic(self) -> None:
+        """Участок 2606333301: старый расчёт (шнурок в абсолютных метрах, градус широты
+        111 132,92 м) давал 6,94 м², геодезическая площадь WGS84 (pyproj) — 6,9586 м²."""
+        geo = {"type": "Polygon", "coordinates": [[
+            [37.6462731, 55.8182865], [37.6462342, 55.8182895],
+            [37.646241, 55.8183149], [37.64628, 55.8183111], [37.6462731, 55.8182865],
+        ]]}
+        self.assertEqual(extract_plot_geometry(geo).area, 6.96)
+
+    def test_meters_per_degree_matches_geodesic(self) -> None:
+        """Длины градуса на широте Москвы совпадают с геодезическими WGS84 (pyproj) до 1e-6."""
+        for lat, per_lon, per_lat in ((55.2, 63675.419, 111327.210), (55.75, 62794.933, 111337.277), (56.0, 62392.771, 111341.829)):
+            got_lon, got_lat = geometry.meters_per_degree(lat)
+            self.assertAlmostEqual(got_lon / per_lon, 1, delta=1e-6)
+            self.assertAlmostEqual(got_lat / per_lat, 1, delta=1e-6)
+
+    def test_center_is_area_centroid_not_vertex_mean(self) -> None:
+        """Г-образный участок: центр — центроид по площади, а не среднее вершин."""
+        # Г: квадрат 4×4 без верхнего правого квадрата 2×2; центроид (5/3, 5/3) внутри
+        geo = self._polygon([(0, 0), (4, 0), (4, 2), (2, 2), (2, 4), (0, 4)])
+        lon, lat, area = extract_plot_geometry(geo)[:3]
+        x, y = self._m(lon, lat)
+        self.assertAlmostEqual(x, 5 / 3, delta=1e-6)
+        self.assertAlmostEqual(y, 5 / 3, delta=1e-6)
+        self.assertEqual(area, 12.0)
+
+    def test_center_outside_shape_moves_inside(self) -> None:
+        """П-образный участок: центроид в вырезе, центр — внутри фигуры."""
+        # П: 6×6, вырез 2×4 снизу посередине; центроид (3; 92/28 ≈ 3,29) попадает в вырез
+        geo = self._polygon([(0, 0), (2, 0), (2, 4), (4, 4), (4, 0), (6, 0), (6, 6), (0, 6)])
+        lon, lat, area = extract_plot_geometry(geo)[:3]
+        pt = self._m(lon, lat)
+        self.assertEqual(area, 28.0)
+        self.assertFalse(self._in_rect(pt, 2, 0, 4, 4), pt)
+        self.assertTrue(
+            self._in_rect(pt, 0, 0, 2, 6) or self._in_rect(pt, 4, 0, 6, 6) or self._in_rect(pt, 0, 4, 6, 6),
+            pt,
+        )
+        # Центр на горизонтали центроида, если она пересекает фигуру
+        self.assertAlmostEqual(pt[1], 92 / 28, delta=1e-6)
+
+    def test_widest_segment_is_chosen(self) -> None:
+        """Центроид в вырезе: центр — середина более широкого отрезка на его горизонтали."""
+        # 6×6 с вырезом x ∈ [2; 3,5], y ∈ [0; 4]: центроид (3,05; 3,2) в вырезе, на y = 3,2
+        # отрезки [0; 2] и [3,5; 6] — шире правый
+        geo = self._polygon([(0, 0), (2, 0), (2, 4), (3.5, 4), (3.5, 0), (6, 0), (6, 6), (0, 6)])
+        x, y = self._m(*extract_plot_geometry(geo)[:2])
+        self.assertAlmostEqual(x, 4.75, delta=1e-6)
+        self.assertAlmostEqual(y, 3.2, delta=1e-6)
+
+    def _assert_well_inside(self, geo: dict, lon: float, lat: float) -> None:
+        """Центр внутри фигуры и не ближе CENTER_MARGIN_M к её границе."""
+        part = geometry._Part(geometry._polygons(geo)[0])
+        pt = ((lon - part.lon0) * part.kx, (lat - part.lat0) * part.ky)
+        self.assertTrue(geometry._inside(pt, part.rings), pt)
+        self.assertGreaterEqual(geometry._boundary_distance(pt, part.rings), geometry.CENTER_MARGIN_M, pt)
+
+    def test_real_bowtie_center_is_not_on_crossing(self) -> None:
+        """Участок 2755593621 («бабочка»): центроид — точка пересечения, центр — внутри крыла."""
+        geo = {"type": "Polygon", "coordinates": [[
+            [37.455116356, 55.658520828], [37.45514814, 55.658520875],
+            [37.455116281, 55.658537], [37.455148065, 55.658537047],
+            [37.455116356, 55.658520828],
+        ]]}
+        result = extract_plot_geometry(geo)
+        self.assertGreater(result.area, 1.5)
+        self._assert_well_inside(geo, result.lon, result.lat)
+
+    def test_figure_eight_center_is_not_on_pinch(self) -> None:
+        """«Восьмёрка», касающаяся себя в вершине: центр не в точке касания."""
+        geo = self._polygon([(0, 0), (2, 2), (4, 0), (4, 4), (2, 2), (0, 4)])
+        result = extract_plot_geometry(geo)
+        self.assertEqual(result.area, 8.0)
+        self._assert_well_inside(geo, result.lon, result.lat)
+
+    def test_figure_eight_with_horizontal_edges(self) -> None:
+        """«Восьмёрка» из двух треугольников с горизонтальными основаниями: центр — в
+        середине полосы одного из них, а не на точке касания или основании."""
+        geo = self._polygon([(0, 0), (2, 0), (1, 1), (2, 2), (0, 2), (1, 1)])
+        result = extract_plot_geometry(geo)
+        self.assertEqual(result.area, 2.0)
+        self._assert_well_inside(geo, result.lon, result.lat)
+
+    def test_degenerate_threshold(self) -> None:
+        """Часть не больше MIN_AREA_M2 — среднее вершин; чуть больше — точка внутри фигуры,
+        хотя площадь после округления до 0,01 м² равна 0 и не хранится."""
+        # Треугольник 1 мм × 1 мм: 0,5 мм² ≤ 1 мм² — вырожден
+        tiny = self._polygon([(0, 0), (0.001, 0), (0, 0.001)])
+        result = extract_plot_geometry(tiny)
+        self.assertIsNone(result.area)
+        x, y = self._m(result.lon, result.lat)
+        self.assertAlmostEqual(x, 0.001 / 3, delta=1e-9)  # среднее вершин = центроид треугольника
+        # Г-образный уголок 3 × 3 мм без квадрата 2 × 2 мм: 5 мм² — не вырожден, площадь 0,00
+        corner = self._polygon([(0, 0), (0.003, 0), (0.003, 0.001), (0.001, 0.001), (0.001, 0.003), (0, 0.003)])
+        result = extract_plot_geometry(corner)
+        self.assertIsNone(result.area)
+        x, y = self._m(result.lon, result.lat)
+        # Не среднее вершин (≈ 1,33 мм; 1,33 мм — вне уголка), а точка внутри фигуры
+        # (запаса 1 см у миллиметровой фигуры нет, поэтому точка не обязательно центроид)
+        self.assertTrue(self._in_rect((x, y), 0, 0, 0.003, 0.001) or self._in_rect((x, y), 0, 0, 0.001, 0.003), (x, y))
+
+    def test_short_ring_gives_center_only(self) -> None:
+        """Кольцо из двух точек — не контур, но центр (среднее вершин) у участка есть."""
+        geo = {"type": "Polygon", "coordinates": [[[37.0, 55.0], [37.2, 55.4], [37.0, 55.0]]]}
+        self.assertEqual(tuple(extract_plot_geometry(geo)), (37.1, 55.2, None, None))
+
+    def test_short_ring_center_same_in_xml_and_json(self) -> None:
+        """Кольцо из одной-двух точек даёт один и тот же центр в XML (плоский список) и JSON."""
+        import xml.etree.ElementTree as ET
+
+        from src.importer import _xml_geo_to_obj
+
+        def xml(points: list[list[float]], gtype: str) -> dict:
+            body = "".join(f"<coordinates>{v}</coordinates>" for pt in points for v in pt)
+            return _xml_geo_to_obj(ET.fromstring(f"<geoData>{body}<type>{gtype}</type></geoData>"))
+
+        a, b, c, d = [37.0, 55.0], [37.2, 55.4], [38.0, 56.0], [38.2, 56.4]
+        cases = [
+            ("Polygon", [a, b, a], [[a, b, a]]),
+            ("Polygon", [a, b], [[a, b]]),
+            ("Polygon", [a, a, b, a], [[a, a, b, a]]),  # XML склеивает задвоенную вершину
+            ("Polygon", [a], [[a]]),
+            ("MultiPolygon", [a, b, a, c, d, c], [[[a, b, a]], [[c, d, c]]]),
+            ("Polygon", [a, b, a, c], [[a, b, a, c]]),  # три разные вершины: вырожденный контур
+        ]
+        for gtype, flat, nested in cases:
+            from_xml = extract_plot_geometry(xml(flat, gtype))
+            from_json = extract_plot_geometry({"type": gtype, "coordinates": nested})
+            self.assertEqual(tuple(from_xml), tuple(from_json), (gtype, flat))
+            self.assertIsNotNone(from_xml.lon, (gtype, flat))
+            self.assertIsNone(from_xml.area)
+        # Короткое кольцо рядом с настоящим — шум: контур, площадь и центр — по настоящему,
+        # даже если в JSON короткое кольцо записано внешним
+        square = [[37.0, 55.0], [37.001, 55.0], [37.001, 55.001], [37.0, 55.001], [37.0, 55.0]]
+        for gtype, flat, nested in (
+            ("Polygon", [a, b, a, *square], [[a, b, a], square]),
+            ("Polygon", [*square, a, b, a], [square, [a, b, a]]),
+            ("MultiPolygon", [a, b, a, *square], [[[a, b, a]], [square]]),
+        ):
+            from_xml = extract_plot_geometry(xml(flat, gtype))
+            from_json = extract_plot_geometry({"type": gtype, "coordinates": nested})
+            self.assertEqual(from_xml[:3], from_json[:3], (gtype, flat))
+            self.assertEqual(len(from_json.ring), 4)
+            self.assertGreater(from_json.area, 0)
+            self.assertAlmostEqual(from_json.lon, 37.0005, delta=1e-9)
+
+    def test_junk_geometry_does_not_raise(self) -> None:
+        """Мусор в geoData не ломает extract_plot_geometry: геометрии просто нет."""
+        junk = [
+            {"type": "Polygon", "coordinates": [[{"a": 1}, [1, 2], [3, 4], [5, 6]]]},
+            {"type": "Polygon", "coordinates": [[[10**400, 1], [1, 2], [3, 4]]]},
+            {"type": "Point", "coordinates": [10**400, 1]},
+            "{coordinates=[[[" + "9" * 5000 + ", 1], [1, 2], [3, 4]]], type=Polygon}",
+            '{"type": "Polygon", "coordinates": [[[' + "9" * 5000 + ', 1], [1, 2], [3, 4]]]}',
+        ]
+        for geo in junk:
+            self.assertEqual(tuple(extract_plot_geometry(geo, geo)), (None, None, None, None))
+
+    def test_huge_self_intersecting_ring_is_bounded(self) -> None:
+        """Кольцо из сотен вершин со самопересечениями считается без кубического времени."""
+        n = 1000
+        ring = [((k * 7919 % n) / 10, (k * 104729 % n) / 10) for k in range(n)]
+        geo = self._polygon([(0, 0), *ring[1:]])
+        self.assertFalse(geometry._Part(geometry._polygons(geo)[0]).exact)
+        started = time.monotonic()
+        result = extract_plot_geometry(geo)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIsNotNone(result.lon)
+
+    def test_self_intersecting_bowtie(self) -> None:
+        """«Бабочка» (вершины прямоугольника крест-накрест): площадь нарисованной фигуры."""
+        # Как участок 2755593621: два треугольника по 1 м², знаковая площадь гасится в 0
+        geo = self._polygon([(0, 0), (4, 0), (0, 1), (4, 1)])
+        lon, lat, area = extract_plot_geometry(geo)[:3]
+        self.assertEqual(area, 2.0)
+        x, y = self._m(lon, lat)
+        # Строго внутри одного из треугольников: полуширина на высоте y — 4·|y − 0,5|
+        self.assertTrue(0 < y < 1 and abs(x - 2) < 4 * abs(y - 0.5), (x, y))
+
+    def test_hole_is_subtracted(self) -> None:
+        """Дыра вычитается из площади, центр в неё не попадает."""
+        outer = [(0, 0), (10, 0), (10, 10), (0, 10)]
+        hole = [(1, 1), (5, 1), (5, 9), (1, 9)]
+        lon, lat, area = extract_plot_geometry(self._polygon(outer, hole))[:3]
+        self.assertEqual(area, 68.0)
+        pt = self._m(lon, lat)
+        self.assertFalse(self._in_rect(pt, 1, 1, 5, 9), pt)
+        # Центроид ((500 − 96) / 68 ≈ 5,94; 5) — справа от дыры, внутри фигуры
+        self.assertAlmostEqual(pt[0], (100 * 5 - 32 * 3) / 68, delta=1e-6)
+        self.assertAlmostEqual(pt[1], 5, delta=1e-6)
+
+    def test_multipolygon_center_and_ring_from_same_largest_part(self) -> None:
+        """MultiPolygon: центр и контур — из наибольшей по площади части (с учётом дыр)."""
+        ring_hole = [
+            self._deg([(0, 0), (10, 0), (10, 10), (0, 10)]),
+            self._deg([(0.5, 0.5), (9.5, 0.5), (9.5, 9.5), (0.5, 9.5)]),
+        ]
+        # Вторая часть 5×5 = 25 м² больше первой: 100 − 81 = 19 м², хотя внешнее кольцо меньше
+        solid = [[[self.LON0 + (20 + x) / self.KX, self.LAT0 + y / self.KY] for x, y in pts]
+                 for pts in [[(0, 0), (5, 0), (5, 5), (0, 5), (0, 0)]]]
+        geo = {"type": "MultiPolygon", "coordinates": [ring_hole, solid]}
+        result = extract_plot_geometry(geo)
+        self.assertEqual(result.area, 44.0)
+        x, y = self._m(result.lon, result.lat)
+        self.assertAlmostEqual(x, 22.5, delta=1e-6)
+        self.assertAlmostEqual(y, 2.5, delta=1e-6)
+        self.assertEqual(len(result.ring), 4)
+        self.assertAlmostEqual(self._m(*result.ring[0])[0], 20, delta=1e-6)
+
+    def test_degenerate_center_ignores_repeated_vertices(self) -> None:
+        """Центр вырожденной части — среднее различных вершин: повторы на него не влияют."""
+        geo = self._polygon([(0, 0), (1, 0), (1, 0), (3, 0), (2, 0)])
+        result = extract_plot_geometry(geo)
+        self.assertIsNone(result.area)
+        self.assertAlmostEqual(self._m(result.lon, result.lat)[0], 1.5, delta=1e-6)
+
+    def test_degenerate_polygon(self) -> None:
+        """Вырожденный контур: площади нет, центр — среднее вершин, контур сохраняется."""
+        geo = self._polygon([(0, 0), (1, 0), (3, 0), (2, 0)])
+        result = extract_plot_geometry(geo)
+        self.assertIsNone(result.area)
+        self.assertAlmostEqual(self._m(result.lon, result.lat)[0], 1.5, delta=1e-6)
+        self.assertEqual(len(result.ring), 4)
+
+    def test_center_point_is_not_rounded(self) -> None:
+        """geodata_center и Point хранятся как есть; округление — только в ссылках."""
+        center = {"type": "Point", "coordinates": [37.123456789, 55.987654321]}
+        self.assertEqual(extract_plot_geometry(None, center)[:2], (37.123456789, 55.987654321))
+        self.assertEqual(extract_plot_geometry(center)[:2], (37.123456789, 55.987654321))
+        self.assertEqual(format_coord(37.123456789), "37.123457")
+        ya_url, _ = build_urls(1, 37.123456789, 55.987654321)
+        self.assertEqual(
+            ya_url,
+            "https://yandex.ru/maps/?ll=37.123457%2C55.987654&lang=ru&mode=search&text=55.987654%2C37.123457&z=17",
+        )
+
+    def test_trapezoids_match_shoelace_on_simple_rings(self) -> None:
+        """Разбиение на трапеции даёт те же площадь и центроид, что формула Гаусса."""
+        for n in range(3, 30):
+            # Звёздчатый (простой, невыпуклый) многоугольник с радиусами 1..3 м
+            ring = [
+                (
+                    (1 + (k * 7919 % 13) / 6) * math.cos(2 * math.pi * k / n),
+                    (1 + (k * 7919 % 13) / 6) * math.sin(2 * math.pi * k / n),
+                )
+                for k in range(n)
+            ]
+            self.assertTrue(geometry._is_simple(ring))
+            a, mx, my = geometry._ring_moments(ring)
+            ta = tx = ty = 0.0
+            for t in geometry._trapezoids([ring]):
+                da, dx, dy = geometry._trapezoid_moments(t)
+                ta, tx, ty = ta + da, tx + dx, ty + dy
+            self.assertAlmostEqual(ta, a, delta=1e-9 * a)
+            self.assertAlmostEqual(tx / ta, mx / a, delta=1e-9)
+            self.assertAlmostEqual(ty / ta, my / a, delta=1e-9)
 
 
 class TextCleanupTest(unittest.TestCase):
