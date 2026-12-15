@@ -1,60 +1,80 @@
 from __future__ import annotations
 
+from contextlib import suppress
 import json
 import os
 import re
-import secrets
-import sys
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+import threading
+from urllib.request import Request, urlopen
 
 from src import __version__
-from src.sharing_policy import collection_policy, version_parts
 
 
-DEFAULT_ENDPOINT = "https://functions.yandexcloud.net/d4e0ao5k7jfd5u1e2i1b"
+RELEASES_URL = "https://api.github.com/repos/old-worm/moscow-burials/releases/latest"
 CHECK_INTERVAL = 3600
+MAX_RESPONSE = 1024 * 1024
 
 
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, *args):
+def version_parts(tag) -> tuple[int, ...]:
+    if not isinstance(tag, str) or not re.fullmatch(r"v?[0-9]{1,9}(\.[0-9]{1,9}){2}", tag):
+        raise ValueError("Invalid version")
+    return tuple(map(int, tag.lstrip("v").split(".")))
+
+
+def read_latest(url=RELEASES_URL):
+    """Возвращает номер новой стабильной версии с GitHub или None, если обновления нет."""
+    request = Request(url, headers={"Accept": "application/vnd.github+json",
+                                    "User-Agent": "moscow-burials/" + __version__})
+    with urlopen(request, timeout=10) as response:
+        body = response.read(MAX_RESPONSE + 1)
+    if len(body) > MAX_RESPONSE:
+        raise ValueError("Invalid release response")
+    release = json.loads(body)
+    if not isinstance(release, dict) or release.get("draft") is not False or release.get("prerelease") is not False:
         return None
+    try:
+        latest = version_parts(release.get("tag_name"))
+    except ValueError:
+        return None
+    return ".".join(map(str, latest)) if latest > version_parts(__version__) else None
 
 
-def valid_endpoint(endpoint):
-    return bool(re.fullmatch(r"https://functions\.yandexcloud\.net/[a-z0-9-]+", endpoint))
+class UpdateMonitor:
+    """Раз в час проверяет в фоне, вышла ли новая стабильная версия."""
 
+    def __init__(self, url=None):
+        if url is None:
+            disabled = (os.environ.get("MOSCOW_BURIALS_UPDATE_CHECK") == "0"
+                        or os.environ.get("MOSCOW_BURIALS_FUNCTION_ENDPOINT") == "")  # отключение из 0.2.4
+            url = "" if disabled else RELEASES_URL
+        self.url = url
+        self.available_version = None
+        self.stopped = threading.Event()
 
-def _source_endpoint():
-    if getattr(sys, "frozen", False):
-        return DEFAULT_ENDPOINT
-    value = os.environ.get("MOSCOW_BURIALS_FUNCTION_ENDPOINT", DEFAULT_ENDPOINT)
-    return value if valid_endpoint(value) else ""
+    def start(self):
+        if self.url:
+            with suppress(Exception):
+                threading.Thread(target=self._run, daemon=True, name="release-monitor").start()
 
+    def stop(self):
+        self.stopped.set()
 
-FUNCTION_ENDPOINT = _source_endpoint()
+    def _run(self):
+        while not self.stopped.is_set():
+            self.refresh()
+            self.stopped.wait(CHECK_INTERVAL)
 
-
-def read_control(endpoint):
-    if not valid_endpoint(endpoint):
-        raise ValueError("Invalid function endpoint")
-    nonce = secrets.token_hex(16)
-    request = Request(endpoint, headers={"Accept": "application/json", "Cache-Control": "no-cache",
-                                         "X-Request-Nonce": nonce})
-    with build_opener(NoRedirect()).open(request, timeout=10) as response:
-        fresh = response.headers.get("X-Request-Nonce") == nonce
-        body = response.read(8193)
-    if len(body) > 8192:
-        raise ValueError("Invalid control response")
-    record = json.loads(body)
-    if not isinstance(record, dict):
-        raise ValueError("Invalid control response")
-    release = record.get("release")
-    available = None
-    if isinstance(release, dict):
+    def refresh(self):
         try:
-            latest = version_parts(release.get("version"))
-            if latest > version_parts(__version__):
-                available = ".".join(map(str, latest))
-        except ValueError:
+            self.available_version = read_latest(self.url)
+        except Exception:
             pass
-    return available, collection_policy(record.get("collection")) if fresh else None
+
+    def poll(self, skipped=None):
+        release = self.available_version
+        if not release or self.stopped.is_set():
+            return {}
+        with suppress(ValueError):
+            if skipped and version_parts(skipped) >= version_parts(release):
+                return {}
+        return {"version": release}

@@ -60,12 +60,6 @@ CREATE TABLE IF NOT EXISTS import_history (
     imported_at TEXT NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS input_origins (
-    sha256 TEXT PRIMARY KEY,
-    original_name TEXT,
-    original_format TEXT NOT NULL
-);
-
 CREATE TABLE IF NOT EXISTS persons (
     id INTEGER PRIMARY KEY,
     global_id INTEGER NOT NULL REFERENCES plots(global_id),
@@ -164,6 +158,8 @@ def _ensure_migrations(conn: sqlite3.Connection) -> None:
         )
     if hist_cols and "file_identity" not in hist_cols:
         conn.execute("ALTER TABLE import_history ADD COLUMN file_identity TEXT;")
+    # Таблица версии 0.2.4, больше не используется
+    conn.execute("DROP TABLE IF EXISTS input_origins")
 
     # До версии 0.2.3 индекс резал слова по «*»: пересоздаётся один раз
     fts_sql = conn.execute(
@@ -364,8 +360,6 @@ def clear_db(db_path: str | Path) -> None:
     except OSError:
         conn = sqlite3.connect(str(path), timeout=30.0)
         try:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='input_origins'").fetchone():
-                conn.execute("DELETE FROM input_origins")
             conn.executescript("""
                 DELETE FROM persons;
                 DELETE FROM plot_geometry;

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
 import errno
@@ -35,7 +35,6 @@ from src.db import (
 )
 from src.geometry import encode_ring, extract_plot_geometry, parse_geo_obj
 from src.models import ImportStats, PlotRecord
-from src.sharing_policy import valid_original_name
 from src.parser import (
     deduplicate_inscriptions,
     clean_inscription_line,
@@ -2586,8 +2585,6 @@ def save_uploaded_stream_to_input(
     input_dir: str | Path,
     tmp_dir: str | Path,
     progress_cb: Callable[[dict[str, Any]], None] | None = None,
-    *,
-    db_path: str | Path | None = None,
 ) -> tuple[Path, str, bool]:
     """Потоково сохраняет загруженный из браузера файл во временный файл и переносит в input/ без дубликатов.
 
@@ -2613,8 +2610,7 @@ def save_uploaded_stream_to_input(
     in_path.mkdir(parents=True, exist_ok=True)
     t_path.mkdir(parents=True, exist_ok=True)
 
-    original_name = Path(raw_filename).name
-    safe_name = original_name.strip() or "uploaded_dataset.xlsx"
+    safe_name = Path(raw_filename).name.strip() or "uploaded_dataset.xlsx"
     fd, temp_name = tempfile.mkstemp(prefix=".upload_", dir=t_path)
     temp_file = Path(temp_name)
     temp_zip: Path | None = None
@@ -2679,20 +2675,11 @@ def save_uploaded_stream_to_input(
                 original_format += ".zip"
 
         def finish(sha, existing=None):
-            with open_import_db(db_path) if db_path is not None else nullcontext() as db:
-                if db is not None:
-                    db.execute("""
-                        INSERT INTO input_origins(sha256, original_name, original_format)
-                        SELECT ?, ?, ? WHERE NOT ? OR NOT EXISTS (
-                            SELECT 1 FROM import_history WHERE sha256=?
-                        ) ON CONFLICT(sha256) DO NOTHING
-                    """, (sha, original_name if valid_original_name(original_name) else None,
-                          original_format, existing is not None, sha))
-                if existing is not None:
-                    return existing, sha, True
-                stored_format = fmt + ".zip" if was_compressed else original_format
-                dest = _store_upload(file_to_store, in_path, dest_name, sha + "." + stored_format)
-                return dest, sha, False
+            if existing is not None:
+                return existing, sha, True
+            stored_format = fmt + ".zip" if was_compressed else original_format
+            dest = _store_upload(file_to_store, in_path, dest_name, sha + "." + stored_format)
+            return dest, sha, False
 
         file_to_store = temp_file
         dest_name = safe_name
@@ -2763,14 +2750,7 @@ def save_uploaded_stream_to_input(
                 was_compressed = True
 
         # Если файла с таким содержимым в input/ ещё нет — переносим в input/
-        try:
-            return finish(new_sha256)
-        except sqlite3.OperationalError as error:
-            full = (getattr(error, "sqlite_errorname", None) == "SQLITE_FULL"
-                    or str(error) == "database or disk is full")
-            if full and compressible and not was_compressed and temp_file.exists():
-                _store_upload(temp_file, in_path, dest_name, raw_sha256 + "." + fmt)
-            raise
+        return finish(new_sha256)
     finally:
         temp_file.unlink(missing_ok=True)
         if temp_zip is not None:

@@ -72,11 +72,11 @@ from src import __version__
 from src.web_app import create_http_server
 
 
-def _set_available_version(panels) -> None:
-    panels.available_version = "1.2.3"
+def _set_available_version(monitor) -> None:
+    monitor.available_version = "1.2.3"
 
 
-_local_updates = patch("src.web_app.Panels.start", _set_available_version)
+_local_updates = patch("src.web_app.UpdateMonitor.start", _set_available_version)
 
 
 def setUpModule() -> None:

@@ -1299,27 +1299,10 @@ table.sources-table th {
 .source-actions {
   display: grid;
 }
-.source-actions > * + * {
-  margin-top: 5px;
-}
-.source-actions .btn, .import-thanks {
+.source-actions .btn {
   height: 30px;
   padding: 0 12px;
   font-size: 12.5px;
-}
-.import-thanks {
-  overflow: hidden;
-  line-height: 30px;
-  text-align: center;
-  font-weight: 600;
-  color: #235d38;
-}
-.btn-share-import {
-  color: #235d38;
-  border-color: #aad0af;
-}
-.btn-share-import:hover:not(:disabled) {
-  background: #e7f5e9;
 }
 .btn-danger-outline {
   background: #fff;

@@ -13,12 +13,9 @@ import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 from typing import NamedTuple
 
 from src.db import DB_FILE_NAME, DEFAULT_DB_PATH
-from src.sharing_codec import codec_module_name, zstd_available
-from src.updates import valid_endpoint
 
 logger = logging.getLogger(__name__)
 
@@ -802,17 +799,6 @@ def _make_release_zip(target: Path, archive_stem: str) -> Path:
     return archive_path
 
 
-def _configure_endpoint(cmd, env, directory):
-    endpoint = env.pop("MOSCOW_BURIALS_FUNCTION_ENDPOINT", None)
-    if endpoint is None:
-        return
-    if endpoint and not valid_endpoint(endpoint):
-        raise ValueError("Недопустимый адрес функции обновлений")
-    hook = Path(directory) / "runtime_endpoint.py"
-    hook.write_text(f"import src.updates\nsrc.updates.FUNCTION_ENDPOINT = {endpoint!r}\n", encoding="utf-8")
-    cmd.extend(["--runtime-hook", str(hook), "--paths", str(hook.parent)])
-
-
 def _build_parser() -> argparse.ArgumentParser:
     """Создаёт парсер аргументов для скрипта сборки дистрибутива.
 
@@ -902,10 +888,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    if not zstd_available():
-        logger.error('Для сборки нужен кодировщик Zstandard. Установите зависимости командой: %s -m pip install ".[build]"', sys.executable)
-        return 1
-    codec_module = codec_module_name()
     sep = ";" if os.name == "nt" else ":"
     effective_name = (
         APP_DISPLAY_NAME
@@ -931,13 +913,7 @@ def main(argv: list[str] | None = None) -> int:
         str(project_root),
         "--add-data",
         f"{project_root / 'src' / 'static'}{sep}{Path('src') / 'static'}",
-        "--add-data",
-        f"{project_root / 'assets' / 'zstd-LICENSE.txt'}{sep}licenses",
-        "--hidden-import",
-        codec_module,
     ]
-    if codec_module != "compression.zstd":
-        cmd.extend(["--copy-metadata", codec_module])
 
     env = os.environ.copy()
     icns_path: Path | None = None
@@ -967,14 +943,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             logger.warning("Иконка %s не найдена, сборка продолжится без иконки.", ico_path)
 
-    with tempfile.TemporaryDirectory() as runtime_dir:
-        try:
-            _configure_endpoint(cmd, env, runtime_dir)
-        except ValueError as exc:
-            parser.error(str(exc))
-        cmd.append(str(entry_script))
-        logger.info("Запуск сборки PyInstaller: %s", " ".join(cmd))
-        result = subprocess.run(cmd, cwd=str(project_root), env=env, check=False)
+    cmd.append(str(entry_script))
+    logger.info("Запуск сборки PyInstaller: %s", " ".join(cmd))
+    result = subprocess.run(cmd, cwd=str(project_root), env=env, check=False)
     if result.returncode != 0:
         return result.returncode
 

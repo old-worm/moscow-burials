@@ -646,10 +646,6 @@ async function loadSources() {
     tbody.innerHTML = "";
     for (const f of files) {
       const tr = document.createElement("tr");
-      if (f.imported) {
-        tr.dataset.fileName = f.file_name;
-        tr.dataset.sha256 = f.sha256;
-      }
       const statusBadge = f.imported
         ? `<span class="badge-ok">Импортирован</span>`
         : `<span class="badge-new">Не импортирован</span>`;
@@ -689,7 +685,6 @@ async function loadSources() {
         await startImportFromInput(fileName, srcDate);
       });
     });
-    document.dispatchEvent(new Event("sourcesloaded"));
   } catch (err) {
     if (err instanceof TypeError) {
       showServerStoppedOverlay(false);

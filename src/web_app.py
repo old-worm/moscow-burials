@@ -43,8 +43,7 @@ from src.map_data import load_cemetery_geometry
 from src.models import PersonFilter, SearchQuery
 from src.parser import format_coord, format_display_inscription
 from src.search import NAME_VARIANT_LEVELS, get_db_meta, search_plots
-from src.panels import Panels
-from src.sharing_pacing import pause_compression_during_import
+from src.updates import UpdateMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -341,7 +340,7 @@ def create_http_server(
     resolved_input.mkdir(parents=True, exist_ok=True)
     resolved_tmp.mkdir(parents=True, exist_ok=True)
 
-    panels = Panels(resolved_db, resolved_input)
+    updates = UpdateMonitor()
     cached_meta: dict[str, Any] | None = None
     # Сжатые ответы /api/cemetery/<id>/geometry; сбрасываются вместе с cached_meta.
     geometry_cache: dict[int, bytes] = {}
@@ -491,7 +490,6 @@ def create_http_server(
             )
             snapshot = dict(import_job)
 
-        @pause_compression_during_import()
         def _worker() -> None:
             nonlocal cached_meta, current_cancel_token
             logger.info(
@@ -509,7 +507,6 @@ def create_http_server(
                     progress_cb=_update_progress,
                     cancel_token=cancel_token,
                 )
-                panels.imports_changed()
                 cached_meta = None
                 _invalidate_geometry_cache()
                 with job_lock:
@@ -855,10 +852,7 @@ def create_http_server(
                 message = json.loads(self.rfile.read(length))
                 action = message.get("action")
                 skipped = message.get("skipped")
-                if action == "poll":
-                    self._send_json(panels.poll(skipped, imports=message.get("imports") is True))
-                else:
-                    self._send_json({"ok": panels.action(action, message.get("token"))})
+                self._send_json(updates.poll(skipped) if action == "poll" else {})
             except Exception:
                 self._send_json({})
 
@@ -883,7 +877,7 @@ def create_http_server(
                 self._send_json({
                     "status": "ok",
                     "active_clients": count,
-                    "available_version": panels.available_version,
+                    "available_version": updates.available_version,
                 })
                 return
 
@@ -1016,7 +1010,6 @@ def create_http_server(
                             )
                             return
                         clear_db(resolved_db)
-                        panels.imports_changed()
                         cached_meta = None
                         _invalidate_geometry_cache()
                         import_job.clear()
@@ -1120,16 +1113,14 @@ def create_http_server(
                             content_length,
                             src_date or "авто",
                         )
-                        with pause_compression_during_import():
-                            saved_path, sha_hex, was_dup = save_uploaded_stream_to_input(
-                                stream=self.rfile,
-                                content_length=content_length,
-                                raw_filename=raw_fname,
-                                db_path=resolved_db,
-                                input_dir=resolved_input,
-                                tmp_dir=resolved_tmp,
-                                progress_cb=_update_progress,
-                            )
+                        saved_path, sha_hex, was_dup = save_uploaded_stream_to_input(
+                            stream=self.rfile,
+                            content_length=content_length,
+                            raw_filename=raw_fname,
+                            input_dir=resolved_input,
+                            tmp_dir=resolved_tmp,
+                            progress_cb=_update_progress,
+                        )
                     except Exception as exc:
                         with job_lock:
                             import_job["running"] = False
@@ -1193,7 +1184,7 @@ def create_http_server(
         allow_reuse_address = sys.platform != "win32"
 
         def server_close(self) -> None:
-            panels.stop()
+            updates.stop()
             super().server_close()
 
         def server_bind(self) -> None:
@@ -1205,7 +1196,7 @@ def create_http_server(
 
     server = LocalLoopbackHTTPServer((host, port), GravesRequestHandler)
 
-    panels.start()
+    updates.start()
 
     if idle_timeout_sec > 0:
         check_interval = min(5.0, max(0.05, idle_timeout_sec / 2.0))
